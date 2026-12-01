@@ -73,7 +73,9 @@
   /* ------------------------------------------------------------------ */
   /* IndexedDB helpers                                                   */
   /* ------------------------------------------------------------------ */
-  function openDB() {
+  /** Open IndexedDB with retry + exponential backoff (R-7). */
+  function openDBWithRetry(attempt) {
+    attempt = attempt || 0;
     return new Promise((resolve, reject) => {
       if (!hasIndexedDB()) {reject(new Error('IndexedDB unavailable')); return;}
       const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -88,43 +90,113 @@
       };
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
+    }).catch((error) => {
+      if (attempt >= 2) {throw error;}
+      const delay = 50 * Math.pow(2, attempt);
+      logError(`[Storage] openDB attempt ${attempt + 1} failed:`, error?.message || error);
+      return new Promise((resolve) => setTimeout(resolve, delay)).then(() => openDBWithRetry(attempt + 1));
+    });
+  }
+
+  function openDB() {
+    return openDBWithRetry(0);
+  }
+
+  /** Retry wrapper for IndexedDB operations (R-7). */
+  function withRetry(label, fn, attempts) {
+    attempts = attempts || 3;
+    return new Promise((resolve, reject) => {
+      let lastError = null;
+      const tryOnce = (n) => {
+        fn().then(resolve).catch((error) => {
+          lastError = error;
+          if (n >= attempts - 1) {
+            logError(`[Storage] ${label} failed after ${attempts} attempts:`, error?.message || error);
+            reject(lastError);
+            return;
+          }
+          const delay = 50 * Math.pow(2, n);
+          logError(`[Storage] ${label} attempt ${n + 1} failed, retrying in ${delay}ms:`, error?.message || error);
+          setTimeout(() => tryOnce(n + 1), delay);
+        });
+      };
+      tryOnce(0);
     });
   }
 
   function idbGetAll() {
-    return openDB().then((db) => new Promise((resolve, reject) => {
+    return withRetry('idbGetAll', () => openDB().then((db) => new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readonly');
       const store = tx.objectStore(STORE);
       const req = store.getAll();
       req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
       req.onerror = () => reject(req.error);
-    }));
+    })));
   }
 
   function idbAdd(record) {
-    return openDB().then((db) => new Promise((resolve, reject) => {
+    return withRetry('idbAdd', () => openDB().then((db) => new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       const req = store.add(record);
       req.onsuccess = () => resolve(req.result);
       req.onerror = () => reject(req.error);
-    }));
+    })));
   }
 
   function idbClear() {
-    return openDB().then((db) => new Promise((resolve, reject) => {
+    return withRetry('idbClear', () => openDB().then((db) => new Promise((resolve, reject) => {
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       const req = store.clear();
       req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
-    }));
+    })));
+  }
+
+  /** Cheap count without loading records (IndexedDB count query). */
+  function idbCount() {
+    return withRetry('idbCount', () => openDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readonly');
+      const store = tx.objectStore(STORE);
+      const req = store.count();
+      req.onsuccess = () => resolve(Number(req.result) || 0);
+      req.onerror = () => reject(req.error);
+    })));
+  }
+
+  /**
+   * Strip email data from every stored record, in place.
+   * Used by the email console "Clear List" action: post records,
+   * dedupe keys and all other fields are preserved - only the
+   * `email` / `emails` payloads are removed. A version bump makes
+   * other contexts (service worker, popup) re-read from IndexedDB.
+   */
+  function idbStripEmails() {
+    return withRetry('idbStripEmails', () => openDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const req = store.openCursor();
+      req.onsuccess = (event) => {
+        const cursor = event.target.result;
+        if (!cursor) {return;}
+        const value = cursor.value || {};
+        const hadEmail = (Array.isArray(value.emails) && value.emails.length > 0) || !!value.email;
+        if (hadEmail) {
+          cursor.update({ ...value, email: '', emails: [] });
+        }
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('strip transaction aborted'));
+    })));
   }
 
   /* ------------------------------------------------------------------ */
   /* Results cache + version sync                                        */
   /* ------------------------------------------------------------------ */
-  const cache = { loaded: false, records: [], version: 0 };
+  const cache = { loaded: false, records: [], version: 0, dedupeKeys: null, degraded: false };
 
   async function getStoredVersion() {
     if (!hasChromeStorage()) {return cache.version;}
@@ -135,6 +207,7 @@
   async function bumpVersion() {
     const next = (await getStoredVersion()) + 1;
     cache.version = next;
+    cache.loaded = true;
     if (hasChromeStorage()) {
       await chrome.storage.local.set({ [VERSION_KEY]: next });
     }
@@ -166,11 +239,51 @@
     } catch (error) {
       logError('[Storage] idb read/migrate failed:', error?.message || error);
     }
-    const records = await idbGetAll().catch(() => []);
+    const records = await idbGetAll().catch((error) => {
+      logError('[Storage] getResults failed after retries:', error?.message || error);
+      cache.degraded = true;
+      return cache.records.length ? cache.records : [];
+    });
     cache.records = Array.isArray(records) ? records : [];
     cache.loaded = true;
     cache.version = storedVer;
+    cache.degraded = false;
+    // Build a dedupe-key Set for O(1) duplicate checks in appendResult.
+    const deduper = NS.Deduplicator;
+    cache.dedupeKeys = new Set();
+    if (deduper) {
+      for (const r of cache.records) {
+        const k = deduper.buildDedupeKey(r);
+        if (k) {cache.dedupeKeys.add(k);}
+      }
+    } else {
+      for (const r of cache.records) {
+        if (r.postId) {cache.dedupeKeys.add(`id:${String(r.postId).trim().toLowerCase()}`);}
+      }
+    }
     return cache.records;
+  }
+
+  /**
+   * Return only the number of stored results, without loading the records.
+   * Used by status builders where only the count matters (avoids pulling
+   * potentially large record payloads into memory on the hot path).
+   */
+  async function getResultsCount() {
+    const storedVer = await getStoredVersion();
+    if (cache.loaded && cache.version === storedVer) {
+      return cache.records.length;
+    }
+    try {
+      return await idbCount();
+    } catch (error) {
+      logError('[Storage] idb count failed:', error?.message || error);
+      return 0;
+    }
+  }
+
+  function isDegraded() {
+    return !!cache.degraded;
   }
 
   async function getState() {
@@ -205,11 +318,17 @@
     const results = await getResults();
     const deduper = NS.Deduplicator;
     const dedupeKey = deduper ? deduper.buildDedupeKey(record) : null;
-    const duplicate = dedupeKey
-      ? results.some((r) => deduper.buildDedupeKey(r) === dedupeKey)
-      : results.some((r) => r.postId === record.postId);
+    // O(1) duplicate check via cached Set instead of O(n) results.some().
+    let duplicate = false;
+    if (dedupeKey) {
+      if (!cache.dedupeKeys) {
+        cache.dedupeKeys = new Set(results.map((r) => (deduper ? deduper.buildDedupeKey(r) : null)).filter(Boolean));
+      }
+      duplicate = cache.dedupeKeys.has(dedupeKey);
+    } else {
+      duplicate = results.some((r) => r.postId === record.postId);
+    }
     if (duplicate) {return { added: false, results };}
-
     try {
       await idbAdd(record);
     } catch (error) {
@@ -218,6 +337,7 @@
     }
     results.push(record);
     cache.records = results;
+    if (dedupeKey && cache.dedupeKeys) {cache.dedupeKeys.add(dedupeKey);}
     await bumpVersion();
     return { added: true, results };
   }
@@ -232,11 +352,29 @@
     // no-op: appends are durable
   }
 
+  async function clearEmails() {
+    try {
+      await idbStripEmails();
+    } catch (error) {
+      logError('[Storage] strip emails failed:', error?.message || error);
+    }
+    // Keep the in-memory cache consistent with what IndexedDB now holds.
+    if (cache.loaded) {
+      cache.records = cache.records.map((record) => ({ ...record, email: '', emails: [] }));
+    }
+    try {
+      await saveState({ emailsFound: 0 });
+    } catch { /* state patch is best-effort */ }
+    await bumpVersion();
+    return true;
+  }
+
   async function clearAll() {
     try {await idbClear();} catch (error) {logError('[Storage] idb clear failed:', error?.message || error);}
     cache.records = [];
     cache.loaded = true;
     cache.version = 0;
+    cache.dedupeKeys = new Set();
     if (hasChromeStorage()) {
       await chrome.storage.local.set({ [VERSION_KEY]: 0 });
       await chrome.storage.local.remove([STATE_KEY, RESULTS_KEY_LEGACY]);
@@ -263,6 +401,8 @@
     DEFAULT_SETTINGS,
     DEFAULT_STATE,
     getResults,
+    getResultsCount,
+    isDegraded,
     getState,
     getSettings,
     saveState,
@@ -270,6 +410,7 @@
     appendResult,
     flushResults,
     scheduleFlush,
-    clearAll
+    clearAll,
+    clearEmails
   };
 })(globalThis);

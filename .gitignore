@@ -13,3 +13,6 @@ Thumbs.db
 # Chrome unpacked build artifacts (if any)
 *.crx
 *.pem
+
+# Release artifacts
+*.zip

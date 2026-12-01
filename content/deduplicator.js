@@ -18,7 +18,7 @@
   'use strict';
 
   const NS = (global.LLPE = global.LLPE || {});
-  const { Helpers, Logger } = NS;
+  const { Helpers } = NS;
 
   /**
    * Deterministic 32-bit FNV-1a hash -> hex string.

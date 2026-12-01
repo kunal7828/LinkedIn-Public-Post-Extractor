@@ -172,6 +172,215 @@ async function pollStatus() {
   }
 }
 
+/* ================================================================== */
+/* CLEAN EMAIL LIST console                                            */
+/* ------------------------------------------------------------------  */
+/* Storage owns the truth (emails are derived from the stored results  */
+/* cache in the service worker). The popup keeps only a view of that   */
+/* list and re-fetches on init + whenever the results version key      */
+/* changes in chrome.storage.local (fired on every append/clear), so   */
+/* new emails show up live during a scan without extra polling.        */
+/* ================================================================== */
+
+// Mirrors Storage.VERSION_KEY in utils/storage.js.
+const RESULTS_VERSION_KEY = 'llpe_results_version_v30';
+const EMAIL_COLLAPSE_KEY = 'llpe_email_console_collapsed';
+
+const emailConsole = {
+  all: [],          // master unique, clean, first-seen-ordered list
+  query: '',        // current search filter (view-only)
+  inFlight: null    // guard against overlapping GET_EMAILS requests
+};
+
+function sameEmailList(a, b) {
+  if (a.length !== b.length) {return false;}
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) {return false;}
+  }
+  return true;
+}
+
+/** Filtered view - never mutates the master list. */
+function getFilteredEmails() {
+  const q = emailConsole.query.trim().toLowerCase();
+  if (!q) {return emailConsole.all;}
+  return emailConsole.all.filter((email) => email.includes(q));
+}
+
+/** Repaint the console from state. Cheap: textarea value only changes when the text differs. */
+function renderEmails() {
+  const total = emailConsole.all.length;
+  const filtered = getFilteredEmails();
+  const query = emailConsole.query.trim();
+
+  const textarea = $('email-list');
+  const nextText = filtered.join('\n');
+  const scrollTop = textarea.scrollTop;
+  if (textarea.value !== nextText) {
+    // Replacing the value collapses the selection; restore scroll so the
+    // user is not yanked to the top on every incoming email.
+    textarea.value = nextText;
+    textarea.scrollTop = Math.min(scrollTop, textarea.scrollHeight);
+  }
+
+  $('email-console-wrap').classList.toggle('has-items', total > 0);
+  // Empty state carries its own message; hide the redundant "0 unique emails" row.
+  $('email-meta-row').hidden = total === 0;
+  $('email-count-pill').textContent = formatNumber(total);
+  $('email-unique-label').textContent = `${formatNumber(total)} unique email${total === 1 ? '' : 's'}`;
+
+  const filterLabel = $('email-filter-label');
+  if (query && total > 0) {
+    filterLabel.textContent = `${formatNumber(filtered.length)} shown`;
+    filterLabel.hidden = false;
+  } else {
+    filterLabel.hidden = true;
+  }
+
+  const hasEmails = total > 0;
+  $('btn-email-copy').disabled = !hasEmails;
+  $('btn-email-txt').disabled = !hasEmails;
+  $('btn-email-csv').disabled = !hasEmails;
+  $('btn-email-json').disabled = !hasEmails;
+  $('btn-email-clear').disabled = !hasEmails;
+}
+
+/** Fetch the unique clean list from the service worker and repaint. */
+async function refreshEmails() {
+  if (emailConsole.inFlight) {return emailConsole.inFlight;}
+  emailConsole.inFlight = (async () => {
+    const response = await sendToWorker({ type: 'GET_EMAILS' });
+    if (response && response.ok) {
+      const raw = Array.isArray(response.emails) ? response.emails : [];
+      // Belt and braces: never render anything that fails the shared pipeline,
+      // even if a stale worker answered.
+      const clean = globalThis.LLPE?.EmailCleaner
+        ? globalThis.LLPE.EmailCleaner.uniqueEmails(raw)
+        : raw.filter((e) => typeof e === 'string');
+      if (!sameEmailList(clean, emailConsole.all)) {
+        emailConsole.all = clean;
+        renderEmails();
+      } else {
+        renderEmails(); // keep counts/disabled state accurate
+      }
+    }
+  })().finally(() => {
+    emailConsole.inFlight = null;
+  });
+  return emailConsole.inFlight;
+}
+
+let emailRefreshTimer = null;
+/** Coalesce bursts (one version bump per appended record) into one fetch. */
+function scheduleEmailRefresh() {
+  if (emailRefreshTimer) {return;}
+  emailRefreshTimer = setTimeout(() => {
+    emailRefreshTimer = null;
+    refreshEmails();
+  }, 120);
+}
+
+/** Copy every unique email, one per line. */
+async function handleEmailCopy() {
+  const emails = emailConsole.all;
+  if (!emails.length) {return;}
+  const text = emails.join('\n');
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch {
+    // Fallback for clipboard-permission edge cases in popup contexts.
+    const textarea = $('email-list');
+    textarea.focus();
+    textarea.select();
+    try {copied = document.execCommand('copy');} catch {copied = false;}
+    textarea.setSelectionRange(0, 0);
+  }
+  if (copied) {
+    showSuccess(`Copied ${emails.length} unique email${emails.length === 1 ? '' : 's'} to clipboard.`);
+  } else {
+    showError('Could not copy emails to the clipboard.');
+  }
+}
+
+/** Export the unique clean list via the service worker. */
+async function handleEmailExport(kind) {
+  const response = await sendToWorker({ type: `EXPORT_EMAILS_${kind}` });
+  if (!response.ok) {
+    showError(response.error || 'Email export failed.');
+    return;
+  }
+  showSuccess(`${kind} export started - check your downloads folder.`);
+}
+
+/** Clear the email console and the stored email payloads (posts stay intact). */
+async function handleEmailClear() {
+  if (!emailConsole.all.length) {return;}
+  const confirmed = window.confirm(
+    'Clear the clean email list and remove all stored emails? Extracted post records are kept.'
+  );
+  if (!confirmed) {return;}
+  const response = await sendToWorker({ type: 'CLEAR_EMAILS' });
+  if (!response.ok) {
+    showError(response.error || 'Could not clear the email list.');
+    return;
+  }
+  emailConsole.all = [];
+  renderEmails();
+  showSuccess('Email list cleared.');
+}
+
+/** Collapse/expand the console, optionally persisting the preference. */
+function setEmailCollapsed(collapsed, persist = true) {
+  $('email-body').classList.toggle('collapsed', collapsed);
+  $('email-toggle').setAttribute('aria-expanded', String(!collapsed));
+  if (persist) {
+    try {chrome.storage.local.set({ [EMAIL_COLLAPSE_KEY]: collapsed });} catch { /* ignore */ }
+  }
+}
+
+function initEmailConsole() {
+  // Restore the collapsed preference (best effort).
+  try {
+    chrome.storage.local.get({ [EMAIL_COLLAPSE_KEY]: false }, (data) => {
+      if (chrome.runtime.lastError) {return;}
+      if (data && data[EMAIL_COLLAPSE_KEY]) {setEmailCollapsed(true, false);}
+    });
+  } catch { /* storage unavailable */ }
+
+  $('email-toggle').addEventListener('click', () => {
+    const expanded = $('email-toggle').getAttribute('aria-expanded') === 'true';
+    setEmailCollapsed(expanded); // collapse when currently expanded
+  });
+
+  $('email-search').addEventListener('input', (event) => {
+    emailConsole.query = event.target.value || '';
+    renderEmails(); // view-only: master list is untouched
+  });
+
+  $('btn-email-copy').addEventListener('click', handleEmailCopy);
+  $('btn-email-txt').addEventListener('click', () => handleEmailExport('TXT'));
+  $('btn-email-csv').addEventListener('click', () => handleEmailExport('CSV'));
+  $('btn-email-json').addEventListener('click', () => handleEmailExport('JSON'));
+  $('btn-email-clear').addEventListener('click', handleEmailClear);
+
+  // Live sync: the results version key bumps on every append/clear, which is
+  // exactly when a new email could have been stored. (State is written far
+  // more often, so watching it would only add noise.)
+  try {
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') {return;}
+      if (changes[RESULTS_VERSION_KEY]) {
+        scheduleEmailRefresh();
+      }
+    });
+  } catch { /* onChanged unavailable - manual refresh on init/actions still works */ }
+
+  renderEmails(); // paints empty state + disabled buttons before first fetch
+  refreshEmails();
+}
+
 /** Start extraction with current settings. */
 async function handleStart() {
   const settings = readSettings();
@@ -208,6 +417,10 @@ async function handleClear() {
   showSuccess('Results cleared.');
   const next = { ...(await sendToWorker({ type: 'GET_STATUS' })), uniqueRecords: 0, postsFound: 0, postsProcessed: 0, emailsFound: 0, currentAuthor: '', scrollCount: 0, scrollLimit: 0 };
   renderStatus(next);
+  // Wipes every stored record, which wipes their emails too.
+  emailConsole.all = [];
+  renderEmails();
+  refreshEmails();
 }
 
 /** Trigger an export through the service worker. */
@@ -279,11 +492,20 @@ function init() {
   const capEl2 = $('daily-cap');
   if (capEl2) {capEl2.addEventListener('change', persistSettings);}
 
-  // Initial status render, then poll while open.
+  // Initial status render, then poll while open. Poll faster while a scan is
+  // active (live counters), slower when idle to cut service-worker wake-ups.
   pollStatus();
-  setInterval(() => {
-    pollStatus();
-  }, 800);
+  let pollTimer = null;
+  const schedulePoll = (delay) => {
+    if (pollTimer) {clearTimeout(pollTimer);}
+    pollTimer = setTimeout(async () => {
+      try {await pollStatus();} catch { /* ignore transient poll failures */ }
+      const badge = $('status-badge');
+      const active = badge && (badge.dataset.status === 'RUNNING' || badge.dataset.status === 'PAUSED');
+      schedulePoll(active ? 800 : 2000);
+    }, delay);
+  };
+  schedulePoll(800);
 
   $('btn-start').addEventListener('click', handleStart);
   $('btn-pause').addEventListener('click', () => handleControl('PAUSE_EXTRACTION'));
@@ -293,6 +515,9 @@ function init() {
   $('btn-export-csv').addEventListener('click', () => handleExport('EXPORT_CSV'));
   $('btn-export-json').addEventListener('click', () => handleExport('EXPORT_JSON'));
   $('btn-export-html').addEventListener('click', () => handleExport('EXPORT_HTML'));
+
+  // Wire up the CLEAN EMAIL LIST console and paint it.
+  initEmailConsole();
 }
 
 document.addEventListener('DOMContentLoaded', init);

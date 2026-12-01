@@ -39,15 +39,23 @@
 
   /** Resolve our own tab id once (service worker answers from sender.tab.id). */
   function ensureTabId() {
-    if (!tabIdPromise) {
-      tabIdPromise = chrome.runtime
-        .sendMessage({ type: 'CONTENT_HELLO' })
-        .then((res) => (res && typeof res.tabId === 'number' ? res.tabId : null))
-        .catch((error) => {
-          Logger.debug('[ContentScript] tab id handshake failed:', error?.message || error);
-          return null;
-        });
+    if (tabIdPromise) {return tabIdPromise;}
+    if (typeof chrome === 'undefined' || !chrome.runtime) {
+      tabIdPromise = Promise.resolve(null);
+      return tabIdPromise;
     }
+    tabIdPromise = chrome.runtime
+      .sendMessage({ type: 'CONTENT_HELLO' })
+      .then((res) => (res && typeof res.tabId === 'number' ? res.tabId : null))
+      .catch((error) => {
+        const msg = String(error?.message || error);
+        if (/context invalidated|context destroyed/i.test(msg)) {
+          Logger.warn('[ContentScript] extension context invalidated during tab id handshake');
+        } else {
+          Logger.debug('[ContentScript] tab id handshake failed:', msg);
+        }
+        return null;
+      });
     return tabIdPromise;
   }
 
@@ -76,7 +84,7 @@
       postsFound: state.postsFound || 0,
       postsProcessed: state.postsProcessed || 0,
       uniqueRecords: results.length,
-      emailsFound: state.emailsFound || 0,
+      emailsFound: results.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
       currentAuthor: state.currentAuthor || '',
       error: state.error || '',
       scrollCount: state.scrollCount || 0,
@@ -132,7 +140,14 @@
         manager.stop();
         if (await manager.ownsScan()) {
           await Storage.flushResults();
-          await Storage.saveState({ status: 'STOPPED', scanTabId: null });
+          const stoppedResults = await Storage.getResults();
+          await Storage.saveState({
+            status: 'STOPPED',
+            scanTabId: null,
+            uniqueRecords: stoppedResults.length,
+            emailsFound: stoppedResults.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
+            inFlightRecord: null
+          });
         }
         return { ok: true, status: 'STOPPED' };
 
@@ -195,6 +210,22 @@
       Logger.info('[ContentScript] resuming interrupted scan after reload');
       manager.run().catch((err) => Logger.error('[ContentScript] auto-resume failed:', err));
     })();
+
+    // If the page is unloading mid-scan, stop cleanly and notify the SW so
+    // the scan is not left in a RUNNING state pointing at a dead tab.
+    const stopOnUnload = () => {
+      try {
+        if (manager && manager.isRunning) {
+          manager.stop();
+          manager._resetting = true;
+        }
+      } catch { /* ignore */ }
+      try {
+        chrome.runtime.sendMessage({ type: 'CONTENT_UNLOADING' }).catch(() => {});
+      } catch { /* context may already be invalidated */ }
+    };
+    global.addEventListener('pagehide', stopOnUnload, { once: true });
+    global.addEventListener('beforeunload', stopOnUnload, { once: true });
 
     // Make sure batched records reach disk before the page goes away.
     const flush = () => {Storage.flushResults().catch(() => {});};

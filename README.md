@@ -1,4 +1,4 @@
-# LinkedIn Public Post Extractor 3.0.7
+# LinkedIn Public Post Extractor 3.1.0
 
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?style=flat-square&logo=googlechrome)](manifest.json)
 [![Chrome](https://img.shields.io/badge/chrome-114%2B%2B-4285F4?style=flat-square&logo=googlechrome)](manifest.json)
@@ -43,6 +43,7 @@ It does **not** bypass logins, touch private data, call hidden APIs, or perform 
 | Scan lock | A single scan runs at a time: the owning tab is recorded in `state.scanTabId`, control commands are routed to that tab, and starting elsewhere hands the scan off cleanly |
 | Scope | Content scripts are only injected on `https://www.linkedin.com/search/results/*` (declared in the manifest and re-checked at runtime) |
 | Exports | CSV (13 exact columns, UTF-8 BOM for Excel), JSON array, printable HTML report |
+| Clean email console | Collapsible **CLEAN EMAIL LIST** panel at the bottom of the popup: unique, validated, lowercased emails derived from stored results (first-seen order); live updates during scans via the results-version key, search-by-address/domain filter, Copy All, TXT/CSV/JSON export, and a Clear List action that strips stored email payloads while keeping post records |
 | Messaging | Popup → Service Worker → Content Script with typed messages and structured `{ ok, ... }` envelopes |
 | UX | Status badge, 4 live counters, progress bar, last-author indicator, error box, state-aware buttons |
 
@@ -92,7 +93,7 @@ IDLE ──START──▶ RUNNING ──PAUSE──▶ PAUSED
 
 ```
 linkedin-public-post-extractor/
-├── manifest.json                     # MV3 manifest (v3.0.7)
+├── manifest.json                     # MV3 manifest (v3.1.0)
 ├── background/
 │   └── service-worker.js             # Router: popup commands → content script; exports; status from storage
 ├── content/
@@ -145,11 +146,14 @@ No file sets `"type": "module"`; `background/service-worker.js` loads its depend
 | `PAUSE_EXTRACTION` / `RESUME_EXTRACTION` / `STOP_EXTRACTION` | content script (via SW) | routed to the **scan-owner tab** (falling back to the active LinkedIn tab); returns `ok:false` when no scan is active |
 | `GET_STATUS` | content script (falls back to storage-only in SW) | returns counters only: `{ ok, status, postsFound, postsProcessed, uniqueRecords, emailsFound, currentAuthor, error, scrollCount, scrollLimit }` — never `results` |
 | `GET_RESULTS` | service worker (storage only) | full records array |
+| `GET_EMAILS` | service worker (storage only) | `{ ok, emails, count }` - unique clean emails derived from the results cache (first-seen order); no extra storage records |
+| `EXPORT_EMAILS_TXT` / `EXPORT_EMAILS_CSV` / `EXPORT_EMAILS_JSON` | service worker (storage + downloads) | email-list exports: one email per line / single `email` column with BOM / bare JSON string array; keyword-scoped filename |
+| `CLEAR_EMAILS` | service worker (storage only) | strips `email` / `emails` from every stored record in place (posts and dedupe keys are kept), resets `emailsFound`, bumps the results version |
 | `GET_SETTINGS` / `SAVE_SETTINGS` | service worker (storage only) | restores/persists scroll limit/delay in the popup |
 | `CLEAR_RESULTS` | content script + service worker | SW first tells the owner tab to stop/reset, then wipes results + state |
 | `EXPORT_CSV` / `EXPORT_JSON` / `EXPORT_HTML` | service worker (storage + downloads) | works even without a LinkedIn tab; single exports are keyword-scoped, `batchAll` exports one file per keyword |
 
-The popup polls `GET_STATUS` every 800 ms while open, so counters and button states stay live.
+The popup polls `GET_STATUS` every 800 ms while open, so counters and button states stay live. The CLEAN EMAIL LIST console additionally watches the results-version key via `chrome.storage.onChanged`, so newly stored emails appear without waiting for a poll or re-rendered lists.
 
 ---
 
@@ -222,6 +226,16 @@ Pretty-printed array of record objects:
 
 Print-friendly page with a summary header (Total Posts, Unique Posts, Emails Found, Hiring Posts), extraction metadata, and one card per post (author, headline, posted time, post text, public email, profile/post links). Hiring posts show a blue **HIRING** badge and the page has **All / Hiring / Non-Hiring** filter buttons with live counts. Empty-state message when there are no results.
 
+### Clean email exports (`<keyword>-emails.*`)
+
+Derived on demand from the stored results cache (`utils/email-cleaner.js` is the single cleaning pipeline shared by worker and popup):
+
+- cleaning: zero-width control removal, surrounding punctuation stripped, lowercase, format validation (single `@`, label rules, alpha TLD, placeholder/non-mailbox domains rejected), case-insensitive de-duplication preserving first-seen order
+- **TXT** - exactly one email per line, `\r\n` endings
+- **CSV** - a single column named `email` (UTF-8 BOM, same spreadsheet-injection guard as the posts export)
+- **JSON** - a bare array of clean email strings, e.g. `["hr@company.com", "careers@company.in"]`
+- the popup's **Copy All** copies the same list joined with LF, and the **Clear List** button first asks for confirmation, then removes the stored email payloads (post records are kept)
+
 ### Hiring detection
 
 Each post is classified as **hiring** or **non-hiring** by `Helpers.detectHiring()` — a keyword-pattern heuristic run over the expanded post text plus the author's headline (`hiring`, `we're looking for`, `join our team`, `apply now`, `positions open`, `vacancy`, `career opportunity`, etc.; the full pattern list lives in `HIRING_PATTERNS` in `utils/helpers.js`). Negated phrases (`HIRING_NEGATIONS` in the same file) are stripped first, so "We are **not hiring**" or a "**hiring freeze**" is not misclassified.
@@ -250,14 +264,18 @@ Each post is classified as **hiring** or **non-hiring** by `Helpers.detectHiring
 The pure modules and the DOM-dependent extraction logic are both covered:
 
 ```bash
-npm test          # runs both suites
+npm test          # runs all four suites
 npm run test:unit # pure modules only (no Chrome APIs / no DOM)
-npm run test:dom  # jsdom smoke tests against tests/fixtures/linkedin-search.html
+npm run test:dom  # jsdom smoke tests against tests/fixtures/linkedin-search.html + popup console + service worker
 ```
 
-`tests/run.js` covers CSV formula-escaping and column layout, `detectHiring` including negations, `gmail.com` retention in the email extractor, dedupe-key seeding after a reload, JSON/HTML legacy normalization, HTML escaping (XSS), and the storage state defaults for the tab lock and progress counters.
+`tests/run.js` covers CSV formula-escaping and column layout, `detectHiring` including negations, `gmail.com` retention in the email extractor, the shared email cleaning pipeline (punctuation stripping, validation, case-insensitive dedupe, TXT/CSV/JSON builders), dedupe-key seeding after a reload, JSON/HTML legacy normalization, HTML escaping (XSS), and the storage state defaults for the tab lock and progress counters.
 
 `tests/dom/run-dom.js` loads the real selectors / detector / extractor into a jsdom page built from a saved LinkedIn search-results fixture and checks discovery counts, author profile URLs (incl. `/company/`), full 13-ish field extraction, hiring classification, negation, permalink priority, and chrome-stripping from post text. Add new fixtures under `tests/fixtures/` to cover additional LinkedIn layouts.
+
+`tests/dom/run-popup.js` loads the REAL `popup/popup.html` into jsdom with a mocked `chrome.*` environment and drives the CLEAN EMAIL LIST console end to end: live updates on the results-version bump, one-email-per-line rendering, duplicate removal, search filtering (address and domain, view-only), Copy All formatting, export message dispatch, collapse persistence, Clear List (with confirmation), and a 1500-email large-dataset render.
+
+`tests/dom/run-service-worker.js` loads the REAL `background/service-worker.js` with mocked `chrome.*` APIs and verifies the `GET_EMAILS` / `EXPORT_EMAILS_*` / `CLEAR_EMAILS` message handlers byte-for-byte (decodes the data: URLs handed to `chrome.downloads`), plus `GET_STATUS` and the existing posts CSV export.
 
 ---
 
@@ -321,6 +339,7 @@ Planned / candidate improvements, in rough priority order:
 
 | Status | Item | Notes |
 |---|---|---|
+| ? v3.1.0 | Clean Email Console + production hardening | Collapsible clean email list (real-time, searchable, Copy/Export TXT/CSV/JSON/Clear), email cleaning pipeline, production hardening (retry, abort, context-invalidation handling, O(n) dedup, adaptive polling), 58 automated tests, release documentation |
 | ✅ v3.0.7 | Reliability & safety hardening | Single-scan tab lock + owner routing, **IndexedDB** result storage with legacy migration, crash recovery for in-flight records, daily scan cap, keyword-scoped exports, hiring negations, CSV formula guard, XSS fix in HTML report, strict MV3 CSP (no remote scripts), manifest scope limited to `/search/results/*`, unit + DOM test suites, CI |
 | ✅ v3.0.6 | Batch export (all stored keywords) | One file per stored search keyword in a single export; silent downloads to the default folder |
 | ✅ v3.0.5 | Export filter: "Hiring posts only" | Popup checkbox; CSV / JSON / HTML export only hiring posts (legacy records re-classified on the fly) |

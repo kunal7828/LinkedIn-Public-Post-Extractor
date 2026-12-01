@@ -14,6 +14,7 @@ const root = path.join(__dirname, '..');
 for (const file of [
   'utils/logger.js',
   'utils/helpers.js',
+  'utils/email-cleaner.js',
   'content/deduplicator.js',
   'content/email-extractor.js',
   'utils/csv-exporter.js',
@@ -24,7 +25,7 @@ for (const file of [
   require(path.join(root, file));
 }
 
-const { Helpers, Deduplicator, EmailExtractor, CsvExporter, JsonExporter, HtmlExporter, Storage } = globalThis.LLPE;
+const { Helpers, Deduplicator, EmailExtractor, CsvExporter, JsonExporter, HtmlExporter, Storage, EmailCleaner } = globalThis.LLPE;
 
 let passed = 0;
 const failures = [];
@@ -222,6 +223,73 @@ test('HTML report escapes record content', () => {
 });
 
 /* ------------------------------------------------------------------ */
+/* email cleaner (clean email console pipeline)                        */
+/* ------------------------------------------------------------------ */
+
+test('cleaner lowercases and trims', () => {
+  assertEqual(EmailCleaner.cleanEmail('  HR@Company.COM\t'), 'hr@company.com', 'lowercase + trim');
+  assertEqual(EmailCleaner.cleanEmail('\njobs@company.co.in\n'), 'jobs@company.co.in', 'newlines trimmed');
+});
+
+test('cleaner strips surrounding punctuation', () => {
+  assertEqual(EmailCleaner.cleanEmail('(hr@company.com)'), 'hr@company.com', 'parentheses');
+  assertEqual(EmailCleaner.cleanEmail('<hr@company.com>.'), 'hr@company.com', 'angle brackets + period');
+  assertEqual(EmailCleaner.cleanEmail('…careers@company.in,'), 'careers@company.in', 'unicode ellipsis + comma');
+  assertEqual(EmailCleaner.cleanEmail('**jobs@company.com**'), 'jobs@company.com', 'asterisks');
+  assertEqual(EmailCleaner.cleanEmail('"hiring@company.com";'), 'hiring@company.com', 'quotes + semicolon');
+});
+
+test('cleaner rejects invalid and empty values', () => {
+  for (const bad of [null, undefined, '', '   ', 'foo@', '@bar.com', 'a@b', 'a b@c.com', 'plain-string',
+    'double..dots@x.com', 'trail.@x.com', 'a@-x.com', 'a@x..com', 'a@x.c', 'hr@linkedin.com',
+    'you@example.com', 'a@b@c.com']) {
+    assertEqual(EmailCleaner.cleanEmail(bad), null, `reject: ${String(bad)}`);
+  }
+});
+
+test('cleaner enforces case-insensitive uniqueness preserving first-seen order', () => {
+  assertEqual(
+    EmailCleaner.uniqueEmails(['B@X.com', 'a@x.com', 'b@x.COM', ' +c@x.com ']),
+    ['b@x.com', 'a@x.com', 'c@x.com'],
+    'deduped, first-seen order, surrounding punctuation stripped'
+  );
+});
+
+test('collectEmails merges emails array + legacy singular email across records', () => {
+  const records = [
+    { emails: ['HR@X.com', 'ops@x.com'], email: 'hr@x.com' },
+    { emails: [] },
+    { email: 'legacy@y.org' },
+    { emails: ['(ops@x.com)', 'team@z.io'] }, // duplicate with punctuation
+    null
+  ];
+  assertEqual(
+    EmailCleaner.collectEmails(records),
+    ['hr@x.com', 'ops@x.com', 'legacy@y.org', 'team@z.io'],
+    'unique, cleaned, first-seen order'
+  );
+});
+
+test('TXT export is exactly one email per line', () => {
+  assertEqual(EmailCleaner.buildEmailTxt(['a@x.com', 'b@y.com']), 'a@x.com\r\nb@y.com', 'CRLF-separated');
+});
+
+test('CSV export uses a single email column (BOM for Excel)', () => {
+  const csv = EmailCleaner.buildEmailCsvFile(['a@x.com', 'b@y.com']);
+  assert(csv.charCodeAt(0) === 0xfeff, 'BOM present');
+  const lines = csv.replace(/^\uFEFF/, '').split('\r\n');
+  assertEqual(lines[0], '"email"', 'single header column named email');
+  assertEqual(lines[1], '"a@x.com"', 'row 1');
+  assertEqual(lines[2], '"b@y.com"', 'row 2');
+  assertEqual(lines.length, 3, 'header + 2 rows, no extra columns');
+});
+
+test('JSON export is an array of clean email strings', () => {
+  const parsed = JSON.parse(EmailCleaner.buildEmailJson(['a@x.com', 'b@y.com']));
+  assertEqual(parsed, ['a@x.com', 'b@y.com'], 'plain string array');
+});
+
+/* ------------------------------------------------------------------ */
 /* storage (state defaults only - no chrome.storage in Node)           */
 /* ------------------------------------------------------------------ */
 
@@ -230,6 +298,18 @@ test('storage exposes scanner state defaults for tab lock and progress', () => {
   assert('scrollCount' in Storage.DEFAULT_STATE, 'scrollCount default');
   assert('scrollLimit' in Storage.DEFAULT_STATE, 'scrollLimit default');
   assert(typeof Storage.flushResults === 'function', 'flushResults exported');
+});
+
+test('storage exposes clearEmails (email console Clear List path)', () => {
+  assert(typeof Storage.clearEmails === 'function', 'clearEmails exported');
+});
+
+test('storage exposes getResultsCount (count-only, avoids loading records)', () => {
+  assert(typeof Storage.getResultsCount === 'function', 'getResultsCount exported');
+});
+
+test('storage exposes isDegraded (storage health flag)', () => {
+  assert(typeof Storage.isDegraded === 'function', 'isDegraded exported');
 });
 
 /* ------------------------------------------------------------------ */

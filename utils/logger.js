@@ -28,7 +28,9 @@
   };
 
   function shouldLog(level) {
-    return DEBUG || (typeof global.LLPE_DEBUG !== 'undefined' && global.LLPE_DEBUG);
+    if (DEBUG || (typeof global.LLPE_DEBUG !== 'undefined' && global.LLPE_DEBUG)) {return true;}
+    // Always surface warnings and errors even when debug logging is off.
+    return typeof level === 'number' && level >= LEVELS.WARN;
   }
 
   function format(args) {

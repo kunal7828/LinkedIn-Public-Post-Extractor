@@ -21,6 +21,7 @@
 importScripts(
   '../utils/logger.js',
   '../utils/helpers.js',
+  '../utils/email-cleaner.js',
   '../utils/storage.js',
   '../utils/csv-exporter.js',
   '../utils/json-exporter.js',
@@ -28,7 +29,7 @@ importScripts(
 );
 
 const NS = globalThis.LLPE;
-const { Logger, Storage, Helpers, CsvExporter, JsonExporter, HtmlExporter } = NS;
+const { Logger, Storage, Helpers, EmailCleaner, CsvExporter, JsonExporter, HtmlExporter } = NS;
 
 const LINKEDIN_URL_RE = /^https:\/\/(www\.)?linkedin\.com\//i;
 const SEARCH_RESULTS_RE = /\/search\/results\//i;
@@ -132,7 +133,7 @@ function sendMessageWithTimeout(tabId, message, timeoutMs) {
 }
 
 /** Send a message to the content script with timeout; auto-inject + retry once. */
-async function sendToContentScript(tabId, message, timeoutMs = 8000) {
+async function sendToContentScript(tabId, message, timeoutMs = 5000) {
   if (typeof tabId !== 'number') {throw new Error('No active tab');}
   try {
     return await sendMessageWithTimeout(tabId, message, timeoutMs);
@@ -199,7 +200,7 @@ async function buildStatusPayload() {
     postsFound: state.postsFound || 0,
     postsProcessed: state.postsProcessed || 0,
     uniqueRecords: results.length,
-    emailsFound: state.emailsFound || 0,
+    emailsFound: results.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
     currentAuthor: state.currentAuthor || '',
     error: state.error || '',
     scrollCount: state.scrollCount || 0,
@@ -323,6 +324,53 @@ async function handleExport(message) {
   return downloadFile(payload.content, payload.filename, payload.mimeType, { saveAs: true });
 }
 
+/**
+ * Unique, clean email list straight from the results cache.
+ * First-seen order is preserved, so the popup can append
+ * incrementally instead of re-rendering everything.
+ */
+async function collectStoredEmails() {
+  const results = await Storage.getResults();
+  return EmailCleaner.collectEmails(results);
+}
+
+/** Export payload (content + filename + mime) for the clean email list. */
+async function handleEmailExport(message) {
+  const emails = await collectStoredEmails();
+  if (!emails.length) {
+    return { ok: false, error: 'No emails to export yet. Run an extraction first.' };
+  }
+
+  const state = await Storage.getState();
+  const keyword = Helpers.safeFilename(Helpers.searchKeywordFromUrl(state.searchUrl || ''), 'linkedin');
+
+  let content;
+  let extension;
+  let mimeType;
+  switch (message.type) {
+    case 'EXPORT_EMAILS_TXT':
+      content = EmailCleaner.buildEmailTxt(emails);
+      extension = 'txt';
+      mimeType = 'text/plain;charset=utf-8';
+      break;
+    case 'EXPORT_EMAILS_CSV':
+      // Single column named `email`, BOM-prefixed for Excel (matches CSV posts export).
+      content = EmailCleaner.buildEmailCsvFile(emails);
+      extension = 'csv';
+      mimeType = 'text/csv;charset=utf-8';
+      break;
+    case 'EXPORT_EMAILS_JSON':
+      content = EmailCleaner.buildEmailJson(emails);
+      extension = 'json';
+      mimeType = 'application/json;charset=utf-8';
+      break;
+    default:
+      return { ok: false, error: `Unknown email export type: ${message.type}` };
+  }
+
+  return downloadFile(content, `${keyword}-emails.${extension}`, mimeType, { saveAs: true });
+}
+
 /** Hand CLEAR over to the scanning tab (so it stops first), then wipe storage. */
 async function handleClear() {
   const state = await Storage.getState();
@@ -404,6 +452,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return;
     }
 
+    // OCR messages are owned by the offscreen document. The service worker
+    // only *forwards* them; it must not answer its own broadcast, otherwise
+    // chrome.runtime.sendMessage can resolve with this "Unknown message
+    // type" reply instead of the offscreen document's result.
+    if (message.type.startsWith('OCR_')) {
+      return; // let the offscreen listener handle it (returns its own response)
+    }
+
     Logger.debug('[ServiceWorker] message:', message.type);
 
     try {
@@ -414,6 +470,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             tabId: sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null
           });
           break;
+
+        case 'CONTENT_UNLOADING': {
+          // The scanning tab is going away; stop the scan cleanly instead of
+          // leaving it RUNNING against a dead tab.
+          const tabId = sender && sender.tab && typeof sender.tab.id === 'number' ? sender.tab.id : null;
+          const state = await Storage.getState();
+          if (tabId !== null && state.scanTabId === tabId) {
+            await Storage.saveState({ status: 'STOPPED', scanTabId: null });
+          }
+          sendResponse({ ok: true });
+          break;
+        }
 
         case 'START_EXTRACTION':
           sendResponse(await handleStart(message));
@@ -431,7 +499,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           if (message.type === 'STOP_EXTRACTION') {
             // No live scan tab - clear a stale RUNNING state instead of
             // leaving the popup stuck on a scan that cannot be stopped.
-            await Storage.saveState({ status: 'STOPPED', scanTabId: null });
+            const stoppedResults = await Storage.getResults();
+            await Storage.saveState({
+              status: 'STOPPED',
+              scanTabId: null,
+              uniqueRecords: stoppedResults.length,
+              emailsFound: stoppedResults.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
+              inFlightRecord: null
+            });
             sendResponse({ ok: true, status: 'STOPPED' });
             break;
           }
@@ -445,11 +520,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
         case 'GET_STATUS': {
           const state = await Storage.getState();
-          const candidates = [await getLiveSearchTab(state.scanTabId), await findLinkedInTab()];
+          // Probe the live scan owner (if any) for the freshest counters;
+          // fall back to the storage-backed payload otherwise. Bounded
+          // timeout keeps this cheap when no content script is present.
+          const candidates = [await getLiveSearchTab(state.scanTabId)];
+          if (!candidates[0]) {
+            const active = await findLinkedInTab();
+            if (active) {candidates.push(active);}
+          }
           for (const tab of candidates) {
             if (!tab) {continue;}
             try {
-              const response = await sendToContentScript(tab.id, { type: 'GET_STATUS' });
+              const response = await sendToContentScript(tab.id, { type: 'GET_STATUS' }, 1500);
               if (response && response.ok) {sendResponse(response); return;}
             } catch (error) {
               Logger.debug('[ServiceWorker] status probe failed:', error?.message || error);
@@ -462,6 +544,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'GET_RESULTS': {
           const results = await Storage.getResults();
           sendResponse({ ok: true, results });
+          break;
+        }
+
+        case 'GET_EMAILS': {
+          // Served from the in-memory results cache: cheap even when polled often.
+          const emails = await collectStoredEmails();
+          sendResponse({ ok: true, emails, count: emails.length });
+          break;
+        }
+
+        case 'CLEAR_EMAILS': {
+          // Strip only email payloads; post records and dedupe keys are kept.
+          await Storage.clearEmails();
+          sendResponse({ ok: true, emailsFound: 0 });
           break;
         }
 
@@ -515,6 +611,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'EXPORT_JSON':
         case 'EXPORT_HTML': {
           sendResponse(await handleExport(message));
+          break;
+        }
+
+        case 'EXPORT_EMAILS_TXT':
+        case 'EXPORT_EMAILS_CSV':
+        case 'EXPORT_EMAILS_JSON': {
+          sendResponse(await handleEmailExport(message));
           break;
         }
 

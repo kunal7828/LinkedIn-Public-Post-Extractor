@@ -31,7 +31,7 @@
   const DEFAULT_SCROLL_DELAY = 2000;
   const BOTTOM_TOLERANCE = 120;
   const MIN_SCROLL_STEP = 500;
-  const MAX_VERIFY_WAIT_MS = 2500;
+  const PROCESSED_CAP = 5000;
   const NEW_POST_OBSERVE_MS = 2500;
   const OBSERVER_CHECK_THROTTLE_MS = 400;
   const MAX_STALE_RETRIES = 3;
@@ -43,12 +43,16 @@
       this._paused = false;
       this._resetting = false;
       this._epoch = 0;
+      this._abortController = null;
       this._pausePromise = null;
       this._pauseResolve = null;
       this._scrollCount = 0;
       this._scrollLimit = 0;
       this._foundMax = 0;
+      this._lastDiscoveredCount = 0;
       this._processed = new Set();
+      this._processedOrder = [];
+      this._processedDirty = false;
       this._retries = new Map();
       this._deduper = null;
       this._settings = { ...Storage.DEFAULT_SETTINGS };
@@ -67,8 +71,36 @@
     async init() {
       this._settings = await Storage.getSettings();
       const state = await Storage.getState();
-      const processedIds = Array.isArray(state.processedIds) ? state.processedIds : [];
+      let processedIds = Array.isArray(state.processedIds) ? state.processedIds : [];
+      // Reset per-run accumulators so a re-run does not inherit stale counts.
+      this._foundMax = 0;
+      this._lastDiscoveredCount = 0;
+      this._currentAuthor = '';
+      // Crash-consistency guard: if the results store was wiped/lost (browser
+      // data clear, reinstall from another folder, IndexedDB eviction) but
+      // chrome.storage.local kept stale processedIds, every post on the page
+      // would be skipped as "already processed" while nothing is stored.
+      // Start fresh instead of stranding the scan at phantom numbers.
+      if (processedIds.length > 0) {
+        try {
+          let stored = await Storage.getResults();
+          if (stored.length === 0) {
+            // Retry once to avoid wiping on a transient IndexedDB read failure.
+            await new Promise((r) => setTimeout(r, 50));
+            stored = await Storage.getResults();
+          }
+          if (stored.length === 0) {
+            Logger.warn('[ScrollManager] results store is empty but processedIds are stale - starting fresh');
+            processedIds = [];
+            await Storage.saveState({ processedIds: [], postsFound: 0, postsProcessed: 0, emailsFound: 0, uniqueRecords: 0 });
+          }
+        } catch (error) {
+          Logger.warn('[ScrollManager] processedIds sanity check failed:', error?.message || error);
+        }
+      }
       this._processed = new Set(processedIds);
+      this._processedOrder = [...processedIds];
+      this._processedDirty = false;
       // processedIds are the same quick keys used by buildDedupeKey
       // (url:... / id:...), so seed the deduper with them verbatim.
       this._deduper = Deduplicator.create([...processedIds]);
@@ -95,13 +127,17 @@
       this.stop();
       this._stopped = true;
       this._resetting = true;
+      if (this._abortController) {this._abortController.abort();}
+      this._abortController = null;
       this._processed.clear();
+      this._processedOrder = [];
+      this._processedDirty = false;
       this._retries.clear();
       this._deduper = Deduplicator.create([]);
       this._scrollCount = 0;
       this._scrollLimit = 0;
       this._foundMax = 0;
-      this._currentAuthor = '';
+      this._lastDiscoveredCount = 0;
       Logger.info('[ScrollManager] scan state reset');
     }
 
@@ -145,6 +181,23 @@
       }
     }
 
+    /**
+     * Mark a quick key as processed, tracking insertion order for bounded
+     * memory and setting the dirty flag so _persistProgress knows to save.
+     */
+    _markProcessed(quickKey) {
+      if (this._processed.has(quickKey)) {return;}
+      this._processed.add(quickKey);
+      this._processedOrder.push(quickKey);
+      this._processedDirty = true;
+      // Cap unbounded growth: keep only the most recent entries.
+      if (this._processedOrder.length > PROCESSED_CAP) {
+        const overflow = this._processedOrder.length - PROCESSED_CAP;
+        const dropped = this._processedOrder.splice(0, overflow);
+        for (const key of dropped) {this._processed.delete(key);}
+      }
+    }
+
     /** Scroll by one viewport-ish step using rAF + explicit wait. */
     async _scrollStep() {
       return new Promise((resolve) => {
@@ -174,7 +227,6 @@
     async _waitForNewPosts(knownKeys) {
       const deadline = Date.now() + NEW_POST_OBSERVE_MS;
       let lastCheck = 0;
-      const postCount = () => PostDetector.discoverPosts().length;
 
       return new Promise((resolve) => {
         let settled = false;
@@ -191,7 +243,11 @@
           const now = Date.now();
           if (now - lastCheck < OBSERVER_CHECK_THROTTLE_MS) {return;}
           lastCheck = now;
-          if (postCount() > knownKeys.size) {finish(true);}
+          // Fast proxy: count candidate containers before paying for the
+          // full layered discoverPosts() traversal.
+          const proxyCount = document.querySelectorAll('article, [role="article"]').length;
+          if (proxyCount <= knownKeys.size) {return;}
+          if (PostDetector.discoverPosts().length > knownKeys.size) {finish(true);}
         };
         const observer = new MutationObserver(check);
         try {
@@ -217,9 +273,10 @@
     async _processPosts() {
       const posts = PostDetector.discoverPosts();
       let added = 0;
+      this._lastDiscoveredCount = posts.length;
 
       for (const post of posts) {
-        if (this._stopped || this._paused || this._resetting) {break;}
+        if (this._stopped || this._paused || this._resetting || this._abortController?.signal.aborted) {break;}
 
         // Quick key to skip already-processed posts cheaply.
         const postUrl = PostExtractor.findPostUrl(post);
@@ -256,7 +313,7 @@
             this._retries.set(quickKey, attempts);
             if (attempts >= MAX_STALE_RETRIES) {
               Logger.debug(`[ScrollManager] giving up on stale post ${quickKey} after ${attempts} retries`);
-              this._processed.add(quickKey);
+              this._markProcessed(quickKey);
             } else {
               Logger.debug(`[ScrollManager] post stale, retry ${attempts}/${MAX_STALE_RETRIES}`);
             }
@@ -269,7 +326,7 @@
         });
         if (!record) {
           Logger.debug('[ScrollManager] record null, skipping');
-          this._processed.add(quickKey);
+          this._markProcessed(quickKey);
           continue;
         }
 
@@ -277,16 +334,17 @@
         try {await Storage.saveState({ inFlightRecord: record });} catch { /* ignore */ }
 
         // Never persist after a Stop/Clear request slipped in mid-card.
-        if (this._stopped || this._resetting) {break;}
+        if (this._stopped || this._resetting || this._abortController?.signal.aborted) {break;}
 
         // Deduplicate against in-memory + stored results.
         const isNew = this._deduper.isNewAndAdd(record);
 
         if (isNew) {
+          if (this._abortController?.signal.aborted) {break;}
           const { added: stored } = await Storage.appendResult(record);
           if (stored) {
             added++;
-            this._processed.add(quickKey);
+            this._markProcessed(quickKey);
             this._retries.delete(quickKey);
             this._currentAuthor = record.authorName;
             try {await Storage.saveState({ inFlightRecord: null });} catch { /* ignore */ }
@@ -294,12 +352,12 @@
           } else {
             // Stored dedupe says duplicate (e.g., reload).
             Logger.debug('[ScrollManager] duplicate skipped (storage)');
-            this._processed.add(quickKey);
+            this._markProcessed(quickKey);
             this._retries.delete(quickKey);
           }
         } else {
           Logger.debug('[ScrollManager] duplicate skipped (memory)');
-          this._processed.add(quickKey);
+          this._markProcessed(quickKey);
           this._retries.delete(quickKey);
         }
       }
@@ -317,20 +375,26 @@
         return false;
       }
 
-      const current = PostDetector.discoverPosts().length;
+      const current = (typeof this._lastDiscoveredCount === 'number')
+        ? this._lastDiscoveredCount
+        : PostDetector.discoverPosts().length;
       this._foundMax = Math.max(this._foundMax, current);
       const results = await Storage.getResults();
-      await Storage.saveState({
+      const statePatch = {
         status: this._paused ? 'PAUSED' : 'RUNNING',
         postsFound: this._foundMax,
         postsProcessed: this._processed.size,
         uniqueRecords: results.length,
         emailsFound: results.filter((r) => r.emails?.length || r.email).length,
         currentAuthor: this._currentAuthor,
-        processedIds: [...this._processed],
         scrollCount: this._scrollCount,
         scrollLimit: this._scrollLimit
-      });
+      };
+      if (this._processedDirty) {
+        statePatch.processedIds = [...this._processedOrder];
+      }
+      await Storage.saveState(statePatch);
+      if (this._processedDirty) {this._processedDirty = false;}
       // Checkpoint: make sure every stored record is on disk.
       await Storage.flushResults();
       return true;
@@ -347,6 +411,7 @@
       this._stopped = false;
       this._paused = false;
       this._resetting = false;
+      this._abortController = new AbortController();
 
       try {
         await this.init();
@@ -429,25 +494,41 @@
         const finalStatus = this._stopped && !this._resetting ? 'STOPPED' : 'COMPLETED';
         await Storage.flushResults();
         if (epoch === this._epoch && !this._resetting && (await this.ownsScan())) {
+          const finalResults = await Storage.getResults();
           await Storage.saveState({
             status: finalStatus,
+            postsFound: this._foundMax,
             postsProcessed: this._processed.size,
+            uniqueRecords: finalResults.length,
+            emailsFound: finalResults.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
             scrollCount: this._scrollCount,
             scrollLimit: this._scrollLimit,
             completedAt: new Date().toISOString(),
-            scanTabId: null
+            scanTabId: null,
+            inFlightRecord: null
           });
         }
         Logger.info(`[ScrollManager] finished (${finalStatus})`);
       } catch (error) {
-        Logger.error('[ScrollManager] fatal error:', error?.message || error);
-        await Storage.flushResults();
-        if (epoch === this._epoch && !this._resetting && (await this.ownsScan())) {
-          await Storage.saveState({
-            status: 'ERROR',
-            error: String(error?.message || error),
-            scanTabId: null
-          });
+        const msg = (error && (error.stack || error.message)) ? (error.stack || error.message) : String(error);
+        Logger.error('[ScrollManager] fatal error:', msg);
+        await Storage.flushResults().catch(() => {});
+        if (epoch === this._epoch && !this._resetting) {
+          const isContextInvalidated = /context invalidated|context destroyed/i.test(String(error?.message || error));
+          if (isContextInvalidated) {
+            Logger.warn('[ScrollManager] extension context invalidated; stopping gracefully');
+          }
+          try {
+            if (await this.ownsScan()) {
+              await Storage.saveState({
+                status: 'ERROR',
+                error: isContextInvalidated
+                  ? 'Extension context invalidated (page reloaded or extension reloaded). Restart the scan.'
+                  : String(error?.message || error),
+                scanTabId: null
+              });
+            }
+          } catch { /* storage may be unavailable in invalidated context */ }
         }
       } finally {
         if (epoch === this._epoch) {this._running = false;}

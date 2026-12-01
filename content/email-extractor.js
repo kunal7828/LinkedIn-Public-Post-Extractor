@@ -19,7 +19,6 @@
   'use strict';
 
   const NS = (global.LLPE = global.LLPE || {});
-  const { Logger } = NS;
 
   // Matches typical public email addresses.
   // Note: TLD length 2+ covers common cases (com, co.in, io, ...).

@@ -96,10 +96,48 @@
     </div>
   </section>
 
+  <section class="card email-card" aria-label="Clean email list">
+    <button class="email-toggle" id="email-toggle" type="button" aria-expanded="true" aria-controls="email-body">
+      <span class="email-toggle-title">CLEAN EMAIL LIST
+        <span class="email-count-pill" id="email-count-pill" title="Unique emails">0</span>
+      </span>
+      <svg class="email-chevron" id="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body" id="email-body" role="region" aria-label="Extracted emails">
+      <div class="email-search-row">
+        <input type="text" id="email-search" class="email-search" placeholder="Search emails..." autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search emails by address or domain">
+      </div>
+      <div class="email-console-wrap" id="email-console-wrap">
+        <textarea id="email-list" class="email-console" readonly wrap="off" spellcheck="false"
+          aria-label="Unique extracted emails, one per line"></textarea>
+        <div class="email-empty" id="email-empty" aria-hidden="true">
+          <span class="email-empty-title">No emails yet</span>
+          <span class="email-empty-sub">Unique emails found while scanning will appear here, one per line.</span>
+        </div>
+      </div>
+      <div class="email-meta-row" id="email-meta-row">
+        <span id="email-unique-label">0 unique emails</span>
+        <span id="email-filter-label" class="email-filter-label" hidden></span>
+      </div>
+      <div class="controls-row email-btn-row">
+        <button id="btn-email-copy" class="btn btn-export" type="button" disabled>Copy All</button>
+        <button id="btn-email-txt" class="btn btn-export" type="button" disabled>Export TXT</button>
+        <button id="btn-email-csv" class="btn btn-export" type="button" disabled>Export CSV</button>
+        <button id="btn-email-json" class="btn btn-export" type="button" disabled>Export JSON</button>
+      </div>
+      <div class="controls-row email-btn-row email-clear-row">
+        <button id="btn-email-clear" class="btn btn-ghost btn-email-clear" type="button" disabled>Clear List</button>
+      </div>
+    </div>
+  </section>
+
   <footer class="app-footer">
     Extracts only publicly visible data from LinkedIn search results. No login bypass, no private data.
   </footer>
 
+  <script src="../utils/email-cleaner.js"></script>
   <script src="popup.js"></script>
 </body>
 </html>

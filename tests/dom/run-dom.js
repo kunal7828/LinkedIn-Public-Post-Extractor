@@ -73,7 +73,7 @@ try {
     get() { return this.textContent || ''; },
     set(v) { this.textContent = v; }
   });
-} catch (e) { /* already defined */ }
+} catch { /* already defined */ }
 global.LLPE = global.LLPE || {};
 const _nsPlaceholder = null; // modules populate global.LLPE below
 
@@ -93,7 +93,7 @@ for (const f of files) {
   require(path.join(root, f));
 }
 
-const { Selectors, Helpers, PostDetector, PostExtractor, EmailExtractor, Storage } = global.LLPE;
+const { PostDetector, PostExtractor } = global.LLPE;
 
 // ---------- Test harness ----------
 let passed = 0;

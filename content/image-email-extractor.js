@@ -17,7 +17,7 @@
   'use strict';
 
   const NS = (global.LLPE = global.LLPE || {});
-  const { Logger, EmailExtractor, Helpers } = NS;
+  const { Logger, EmailExtractor } = NS;
 
   const MAX_IMAGES_PER_POST = 4;
 
