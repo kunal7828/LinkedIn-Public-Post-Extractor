@@ -96,6 +96,54 @@
     </div>
   </section>
 
+  <section class="card email-card" aria-label="Global search">
+    <button class="email-toggle" id="search-toggle" type="button" aria-expanded="false" aria-controls="search-body">
+      <span class="email-toggle-title">GLOBAL SEARCH & FILTERS
+        <span class="email-count-pill" id="search-count" title="Results">0</span>
+      </span>
+      <svg class="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body collapsed" id="search-body" role="region" aria-label="Global search">
+      <div class="email-search-row">
+        <input type="text" id="gs-query" class="email-search" placeholder="Search posts, authors, emails, keywords..." autocomplete="off" spellcheck="false">
+      </div>
+      <div class="email-search-row" style="display:flex;gap:4px;flex-wrap:wrap;">
+        <button id="gs-filter-today" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">Today</button>
+        <button id="gs-filter-week" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">7 Days</button>
+        <button id="gs-filter-month" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">30 Days</button>
+        <button id="gs-filter-hiring" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">Hiring</button>
+        <button id="gs-filter-emails" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">With Email</button>
+        <button id="gs-filter-noemails" class="btn btn-export" type="button" style="flex:1;font-size:10px;padding:4px;">No Email</button>
+      </div>
+      <div class="sessions-list" id="gs-results" style="max-height:160px;"></div>
+      <div class="email-meta-row">
+        <span id="gs-info">0 results</span>
+        <button id="gs-export" class="btn btn-export" type="button" style="font-size:10px;" disabled>Export Results</button>
+      </div>
+      <div class="email-search-row" style="display:flex;gap:4px;">
+        <input type="text" id="gs-save-name" class="email-search" placeholder="Save search as..." style="flex:1;">
+        <button id="gs-save" class="btn btn-export" type="button" style="font-size:10px;">Save</button>
+      </div>
+      <div class="sessions-list" id="gs-saved" style="max-height:100px;"></div>
+    </div>
+  </section>
+
+  <section class="card email-card" aria-label="Data intelligence">
+    <button class="email-toggle" id="intel-toggle" type="button" aria-expanded="false" aria-controls="intel-body">
+      <span class="email-toggle-title">DATA INTELLIGENCE
+        <span class="email-count-pill" id="intel-domains" title="Top domains">0</span>
+      </span>
+      <svg class="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body collapsed" id="intel-body" role="region" aria-label="Data intelligence">
+      <div id="intel-content" style="font-size:11px;padding:4px;"></div>
+    </div>
+  </section>
+
   <section class="card analytics-card" aria-label="Analytics dashboard">
     <button class="email-toggle" id="analytics-toggle" type="button" aria-expanded="true" aria-controls="analytics-body">
       <span class="email-toggle-title">ANALYTICS DASHBOARD

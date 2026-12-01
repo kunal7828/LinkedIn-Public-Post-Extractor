@@ -606,6 +606,53 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'SAVE_SEARCH': {
+          const ss = await Storage.saveSearch(message.search || {});
+          sendResponse({ ok: true, search: ss });
+          break;
+        }
+
+        case 'LIST_SAVED_SEARCHES': {
+          const searches = await Storage.listSavedSearches();
+          sendResponse({ ok: true, searches });
+          break;
+        }
+
+        case 'GET_SAVED_SEARCH': {
+          const ss = await Storage.getSavedSearch(message.id);
+          sendResponse({ ok: true, search: ss });
+          break;
+        }
+
+        case 'DELETE_SAVED_SEARCH': {
+          await Storage.deleteSavedSearch(message.id);
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'SEARCH_RECORDS': {
+          const records = await Storage.searchRecords(message.query, message.filters);
+          sendResponse({ ok: true, records, count: records.length });
+          break;
+        }
+
+        case 'GET_DATA_INTELLIGENCE': {
+          const intel = await Storage.getDataIntelligence();
+          sendResponse({ ok: true, intel });
+          break;
+        }
+
+        case 'EXPORT_SEARCH_RESULTS': {
+          const content = await Storage.exportSearchResults(message.records, message.format);
+          const state = await Storage.getState();
+          const keyword = Helpers.safeFilename(Helpers.searchKeywordFromUrl(state.searchUrl || ''), 'linkedin');
+          const ext = (message.format || 'json').toLowerCase();
+          const mime = ext === 'csv' ? 'text/csv;charset=utf-8' : ext === 'txt' ? 'text/plain;charset=utf-8' : 'application/json;charset=utf-8';
+          const result = await downloadFile(content, keyword + '-search-results.' + ext, mime, { saveAs: true });
+          sendResponse(result);
+          break;
+        }
+
         case 'CLEAR_EMAILS': {
           // Strip only email payloads; post records and dedupe keys are kept.
           await Storage.clearEmails();

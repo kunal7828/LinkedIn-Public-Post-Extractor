@@ -24,9 +24,10 @@
   const NS = (global.LLPE = global.LLPE || {});
 
   const DB_NAME = 'llpe';
-  const DB_VERSION = 2;
+  const DB_VERSION = 3;
   const STORE = 'results';
   const SESSIONS_STORE = 'sessions';
+  const SAVED_SEARCHES_STORE = 'saved_searches';
   const RESULTS_KEY_LEGACY = 'llpe_results_v30';
   const STATE_KEY = 'llpe_state_v30';
   const SETTINGS_KEY = 'llpe_settings_v30';
@@ -87,6 +88,17 @@
           store.createIndex('postId', 'postId', { unique: false });
           store.createIndex('postUrl', 'postUrl', { unique: false });
           store.createIndex('searchKeyword', 'searchKeyword', { unique: false });
+          store.createIndex('authorName', 'authorName', { unique: false });
+          store.createIndex('isHiring', 'isHiring', { unique: false });
+          store.createIndex('extractedAt', 'extractedAt', { unique: false });
+        } else {
+          // v3: add indexes for search/filter performance on existing stores
+          try {
+            const store = req.transaction.objectStore(STORE);
+            if (!store.indexNames.contains('authorName')) { store.createIndex('authorName', 'authorName', { unique: false }); }
+            if (!store.indexNames.contains('isHiring')) { store.createIndex('isHiring', 'isHiring', { unique: false }); }
+            if (!store.indexNames.contains('extractedAt')) { store.createIndex('extractedAt', 'extractedAt', { unique: false }); }
+          } catch (_e) { /* index creation may fail on some browsers; non-fatal */ }
         }
         // v2: sessions store for extraction history
         if (!db.objectStoreNames.contains(SESSIONS_STORE)) {
@@ -94,6 +106,12 @@
           sStore.createIndex('keyword', 'keyword', { unique: false });
           sStore.createIndex('startedAt', 'startedAt', { unique: false });
           sStore.createIndex('status', 'status', { unique: false });
+        }
+        // v3: saved searches store
+        if (!db.objectStoreNames.contains(SAVED_SEARCHES_STORE)) {
+          const ssStore = db.createObjectStore(SAVED_SEARCHES_STORE, { keyPath: 'id' });
+          ssStore.createIndex('name', 'name', { unique: false });
+          ssStore.createIndex('createdAt', 'createdAt', { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -827,6 +845,216 @@
     return { removed };
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Saved searches (v3.4.0)                                            */
+  /* ------------------------------------------------------------------ */
+  function idbSavedSearchesGetAll() {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(SAVED_SEARCHES_STORE)) {resolve([]); return;}
+      const tx = db.transaction(SAVED_SEARCHES_STORE, 'readonly');
+      const store = tx.objectStore(SAVED_SEARCHES_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbSavedSearchPut(ss) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(SAVED_SEARCHES_STORE, 'readwrite');
+      const store = tx.objectStore(SAVED_SEARCHES_STORE);
+      const req = store.put(ss);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbSavedSearchDelete(id) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(SAVED_SEARCHES_STORE)) {resolve(); return;}
+      const tx = db.transaction(SAVED_SEARCHES_STORE, 'readwrite');
+      const store = tx.objectStore(SAVED_SEARCHES_STORE);
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  async function saveSearch(search) {
+    const s = Object.assign({}, search, { id: search.id || ('ss-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8)), createdAt: search.createdAt || new Date().toISOString(), updatedAt: new Date().toISOString() });
+    try { await idbSavedSearchPut(s); } catch (e) { logError('[Storage] saveSearch failed:', e?.message || e); }
+    await bumpVersion();
+    return s;
+  }
+
+  async function listSavedSearches() {
+    return (await idbSavedSearchesGetAll().catch(() => [])).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+
+  async function getSavedSearch(id) {
+    const all = await idbSavedSearchesGetAll().catch(() => []);
+    return all.find((s) => s.id === id) || null;
+  }
+
+  async function deleteSavedSearch(id) {
+    try { await idbSavedSearchDelete(id); } catch (e) { logError('[Storage] deleteSavedSearch failed:', e?.message || e); }
+    await bumpVersion();
+    return true;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Search & filtering (v3.4.0)                                        */
+  /* ------------------------------------------------------------------ */
+  async function searchRecords(query, filters) {
+    const q = String(query || '').trim().toLowerCase();
+    const f = filters || {};
+    const results = await getResults();
+    const out = [];
+    for (const r of results) {
+      // Text search across multiple fields
+      if (q) {
+        const haystack = [
+          r.postText, r.authorName, r.authorHeadline, r.searchKeyword,
+          r.postUrl, r.postId,
+          ...(Array.isArray(r.emails) ? r.emails : []),
+          r.email || '',
+        ].join(' ').toLowerCase();
+        if (!haystack.includes(q)) { continue; }
+      }
+      // Date range filter
+      if (f.startDate) {
+        const d = r.extractedAt ? new Date(r.extractedAt) : null;
+        if (!d || isNaN(d.getTime()) || d < new Date(f.startDate)) { continue; }
+      }
+      if (f.endDate) {
+        const d = r.extractedAt ? new Date(r.extractedAt) : null;
+        if (!d || isNaN(d.getTime()) || d > new Date(f.endDate)) { continue; }
+      }
+      // Keyword filter
+      if (f.keyword) {
+        if (String(r.searchKeyword || '').toLowerCase() !== String(f.keyword).toLowerCase()) { continue; }
+      }
+      // Domain filter (email domain)
+      if (f.domain) {
+        const emails = [...(Array.isArray(r.emails) ? r.emails : []), ...(r.email ? [r.email] : [])];
+        const hasDomain = emails.some((e) => String(e).toLowerCase().includes('@' + String(f.domain).toLowerCase()));
+        if (!hasDomain) { continue; }
+      }
+      // Hiring filter
+      if (f.hiringOnly === true && !r.isHiring) { continue; }
+      if (f.hiringOnly === false && r.isHiring) { continue; }
+      // Email presence filter
+      if (f.withEmails === true && !((Array.isArray(r.emails) && r.emails.length) || r.email)) { continue; }
+      if (f.withEmails === false && ((Array.isArray(r.emails) && r.emails.length) || r.email)) { continue; }
+      out.push(r);
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Data intelligence (v3.4.0)                                         */
+  /* ------------------------------------------------------------------ */
+  async function getDataIntelligence() {
+    const results = await getResults();
+    const sessions = await listSessions();
+
+    // Top domains
+    const domainMap = {};
+    for (const r of results) {
+      const emails = [...(Array.isArray(r.emails) ? r.emails : []), ...(r.email ? [r.email] : [])];
+      const seen = new Set();
+      for (const e of emails) {
+        const domain = String(e).split('@')[1];
+        if (!domain) { continue; }
+        const d = domain.toLowerCase();
+        if (seen.has(d)) { continue; }
+        seen.add(d);
+        if (!domainMap[d]) { domainMap[d] = { domain: d, count: 0, emails: 0 }; }
+        domainMap[d].count++;
+        domainMap[d].emails += emails.filter((x) => String(x).toLowerCase().endsWith('@' + d)).length;
+      }
+    }
+    const topDomains = Object.values(domainMap).sort((a, b) => b.count - a.count).slice(0, 10);
+
+    // Top hiring keywords
+    const hiringKwMap = {};
+    for (const r of results) {
+      if (!r.isHiring) { continue; }
+      const kw = String(r.searchKeyword || 'unknown').trim() || 'unknown';
+      if (!hiringKwMap[kw]) { hiringKwMap[kw] = { keyword: kw, count: 0 }; }
+      hiringKwMap[kw].count++;
+    }
+    const topHiringKeywords = Object.values(hiringKwMap).sort((a, b) => b.count - a.count).slice(0, 10);
+
+    // Authors with multiple posts
+    const authorMap = {};
+    for (const r of results) {
+      if (!r.authorName) { continue; }
+      if (!authorMap[r.authorName]) { authorMap[r.authorName] = { author: r.authorName, count: 0, profileUrl: r.authorProfileUrl || '' }; }
+      authorMap[r.authorName].count++;
+    }
+    const multiPostAuthors = Object.values(authorMap).filter((a) => a.count > 1).sort((a, b) => b.count - a.count).slice(0, 10);
+
+    // Keywords generating most unique emails
+    const kwEmailMap = {};
+    for (const r of results) {
+      const kw = String(r.searchKeyword || 'unknown').trim() || 'unknown';
+      if (!kwEmailMap[kw]) { kwEmailMap[kw] = { keyword: kw, emails: new Set(), posts: 0 }; }
+      kwEmailMap[kw].posts++;
+      const emails = [...(Array.isArray(r.emails) ? r.emails : []), ...(r.email ? [r.email] : [])];
+      emails.forEach((e) => kwEmailMap[kw].emails.add(String(e).toLowerCase()));
+    }
+    const topEmailKeywords = Object.values(kwEmailMap).map((k) => ({ keyword: k.keyword, uniqueEmails: k.emails.size, posts: k.posts })).sort((a, b) => b.uniqueEmails - a.uniqueEmails).slice(0, 10);
+
+    // Email discovery trends (daily, last 14 days)
+    const now = new Date();
+    const dailyEmails = {};
+    for (let i = 13; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 24 * 60 * 60 * 1000);
+      dailyEmails[d.toISOString().slice(0, 10)] = 0;
+    }
+    for (const r of results) {
+      if (r.extractedAt) {
+        const day = String(r.extractedAt).slice(0, 10);
+        if (dailyEmails[day] !== undefined) {
+          const ec = (Array.isArray(r.emails) ? r.emails.length : 0) + (r.email ? 1 : 0);
+          dailyEmails[day] += ec;
+        }
+      }
+    }
+    const emailTrends = Object.entries(dailyEmails).map(([date, count]) => ({ date, count }));
+
+    return {
+      topDomains,
+      topHiringKeywords,
+      multiPostAuthors,
+      topEmailKeywords,
+      emailTrends,
+      totalResults: results.length,
+      totalSessions: sessions.length,
+    };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Export search results (v3.4.0)                                     */
+  /* ------------------------------------------------------------------ */
+  async function exportSearchResults(records, format) {
+    const fmt = (format || 'json').toLowerCase();
+    if (fmt === 'csv') {
+      const header = 'Post ID,Post URL,Author Name,Author Headline,Hiring Post,Post Text,Email,All Emails,Search Keyword,Extracted At';
+      const rows = (records || []).map((r) => {
+        const esc = (v) => '"' + String(v || '').replace(/"/g, '""') + '"';
+        return [esc(r.postId), esc(r.postUrl), esc(r.authorName), esc(r.authorHeadline), r.isHiring ? 'Yes' : 'No', esc(r.postText), esc(r.email || ''), esc(Array.isArray(r.emails) ? r.emails.join('; ') : ''), esc(r.searchKeyword), esc(r.extractedAt)].join(',');
+      });
+      return '\uFEFF' + [header, ...rows].join('\r\n');
+    }
+    if (fmt === 'txt') {
+      return (records || []).map((r) => r.postText || '').join('\r\n\r\n---\r\n\r\n');
+    }
+    // default json
+    return JSON.stringify(records || [], null, 2);
+  }
+
   function watchExternalChanges() {
     if (!hasChromeStorage() || global.__llpeStorageWatched) {return;}
     global.__llpeStorageWatched = true;
@@ -872,6 +1100,13 @@
     getAnalytics,
     exportBackup,
     importBackup,
-    getStorageUsage
+    getStorageUsage,
+    saveSearch,
+    listSavedSearches,
+    getSavedSearch,
+    deleteSavedSearch,
+    searchRecords,
+    getDataIntelligence,
+    exportSearchResults
   };
 })(globalThis);

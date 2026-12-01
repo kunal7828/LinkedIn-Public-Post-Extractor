@@ -908,7 +908,209 @@ function initEmailManager() {
   });
 }
 
+/* ================================================================== */
+/* GLOBAL SEARCH & DATA INTELLIGENCE (v3.4.0)                        */
+/* ================================================================== */
+
+const gsState = { query: '', filters: {}, results: [], saved: [] };
+
+function escapeHtmlSimple2(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function refreshSearch() {
+  const response = await sendToWorker({ type: 'SEARCH_RECORDS', query: gsState.query, filters: gsState.filters });
+  if (response && response.ok) {
+    gsState.results = response.records || [];
+    renderSearchResults();
+  }
+}
+
+function renderSearchResults() {
+  const container = $('gs-results');
+  container.innerHTML = '';
+  if (gsState.results.length === 0) {
+    container.innerHTML = '<div class="session-item"><span class="session-meta">No results.</span></div>';
+  } else {
+    for (const r of gsState.results.slice(0, 30)) {
+      const div = document.createElement('div');
+      div.className = 'session-item';
+      div.innerHTML = '<span class="session-kw">' + escapeHtmlSimple2(r.authorName || 'Unknown') + '</span>' +
+        (r.isHiring ? '<span class="session-status COMPLETED">Hiring</span>' : '') +
+        '<div class="session-meta">' + escapeHtmlSimple2((r.postText || '').slice(0, 80)) + '</div>' +
+        '<div class="session-meta">' + (r.emails && r.emails.length ? r.emails.join(', ') : 'No email') + ' | ' + (r.searchKeyword || '') + '</div>';
+      container.appendChild(div);
+    }
+  }
+  $('search-count').textContent = formatNumber(gsState.results.length);
+  $('gs-info').textContent = gsState.results.length + ' result' + (gsState.results.length === 1 ? '' : 's');
+  $('gs-export').disabled = gsState.results.length === 0;
+}
+
+async function refreshSavedSearches() {
+  const response = await sendToWorker({ type: 'LIST_SAVED_SEARCHES' });
+  if (response && response.ok) {
+    gsState.saved = response.searches || [];
+    renderSavedSearches();
+  }
+}
+
+function renderSavedSearches() {
+  const container = $('gs-saved');
+  container.innerHTML = '';
+  if (gsState.saved.length === 0) {
+    container.innerHTML = '<div class="session-item"><span class="session-meta">No saved searches.</span></div>';
+    return;
+  }
+  for (const s of gsState.saved) {
+    const div = document.createElement('div');
+    div.className = 'session-item';
+    div.style.cursor = 'pointer';
+    div.innerHTML = '<span class="session-kw">' + escapeHtmlSimple2(s.name) + '</span>' +
+      '<button class="btn btn-ghost" style="float:right;font-size:9px;padding:2px 6px;" data-id="' + s.id + '">Del</button>' +
+      '<div class="session-meta">' + (s.query || '(no query)') + ' | ' + JSON.stringify(s.filters || {}) + '</div>';
+    div.addEventListener('click', function(e) {
+      if (e.target.tagName === 'BUTTON') { return; }
+      gsState.query = s.query || '';
+      gsState.filters = s.filters || {};
+      $('gs-query').value = gsState.query;
+      refreshSearch();
+    });
+    const delBtn = div.querySelector('button');
+    if (delBtn) {
+      delBtn.addEventListener('click', async function() {
+        await sendToWorker({ type: 'DELETE_SAVED_SEARCH', id: s.id });
+        refreshSavedSearches();
+      });
+    }
+    container.appendChild(div);
+  }
+}
+
+async function refreshIntelligence() {
+  const response = await sendToWorker({ type: 'GET_DATA_INTELLIGENCE' });
+  if (response && response.ok && response.intel) {
+    renderIntelligence(response.intel);
+  }
+}
+
+function renderIntelligence(intel) {
+  const container = $('intel-content');
+  if (!container) { return; }
+  let html = '';
+  html += '<b>Top Domains:</b><br>';
+  for (const d of (intel.topDomains || []).slice(0, 5)) {
+    html += d.domain + ' (' + d.count + ')<br>';
+  }
+  html += '<br><b>Top Hiring Keywords:</b><br>';
+  for (const k of (intel.topHiringKeywords || []).slice(0, 5)) {
+    html += k.keyword + ' (' + k.count + ')<br>';
+  }
+  html += '<br><b>Authors with Multiple Posts:</b><br>';
+  for (const a of (intel.multiPostAuthors || []).slice(0, 5)) {
+    html += a.author + ' (' + a.count + ')<br>';
+  }
+  html += '<br><b>Keywords → Most Emails:</b><br>';
+  for (const k of (intel.topEmailKeywords || []).slice(0, 5)) {
+    html += k.keyword + ' (' + k.uniqueEmails + ' emails)<br>';
+  }
+  container.innerHTML = html;
+  $('intel-domains').textContent = (intel.topDomains || []).length;
+}
+
+function initGlobalSearch() {
+  const toggle = $('search-toggle');
+  if (toggle) {
+    toggle.addEventListener('click', function() {
+      const expanded = toggle.getAttribute('aria-expanded') === 'true';
+      $('search-body').classList.toggle('collapsed', expanded);
+      toggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshSearch(); refreshSavedSearches(); }
+    });
+  }
+
+  const intelToggle = $('intel-toggle');
+  if (intelToggle) {
+    intelToggle.addEventListener('click', function() {
+      const expanded = intelToggle.getAttribute('aria-expanded') === 'true';
+      $('intel-body').classList.toggle('collapsed', expanded);
+      intelToggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshIntelligence(); }
+    });
+  }
+
+  const query = $('gs-query');
+  if (query) {
+    let debounceTimer = null;
+    query.addEventListener('input', function(e) {
+      gsState.query = e.target.value || '';
+      if (debounceTimer) { clearTimeout(debounceTimer); }
+      debounceTimer = setTimeout(refreshSearch, 300);
+    });
+  }
+
+  // Date/keyword filters
+  const filterBtns = { 'gs-filter-today': 'today', 'gs-filter-week': 'week', 'gs-filter-month': 'month', 'gs-filter-hiring': 'hiring', 'gs-filter-emails': 'emails', 'gs-filter-noemails': 'noemails' };
+  for (const id in filterBtns) {
+    const btn = $(id);
+    if (btn) {
+      btn.addEventListener('click', function() {
+        const now = new Date();
+        if (filterBtns[id] === 'today') {
+          const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+          const end = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).toISOString();
+          gsState.filters.startDate = start;
+          gsState.filters.endDate = end;
+        } else if (filterBtns[id] === 'week') {
+          gsState.filters.startDate = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000).toISOString();
+          delete gsState.filters.endDate;
+        } else if (filterBtns[id] === 'month') {
+          gsState.filters.startDate = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000).toISOString();
+          delete gsState.filters.endDate;
+        } else if (filterBtns[id] === 'hiring') {
+          gsState.filters.hiringOnly = true;
+        } else if (filterBtns[id] === 'emails') {
+          gsState.filters.withEmails = true;
+        } else if (filterBtns[id] === 'noemails') {
+          gsState.filters.withEmails = false;
+        }
+        refreshSearch();
+      });
+    }
+  }
+
+  // Export search results
+  const gsExport = $('gs-export');
+  if (gsExport) {
+    gsExport.addEventListener('click', async function() {
+      const response = await sendToWorker({ type: 'EXPORT_SEARCH_RESULTS', records: gsState.results, format: 'json' });
+      if (response.ok) { showSuccess('Search results exported.'); }
+      else { showError(response.error || 'Export failed.'); }
+    });
+  }
+
+  // Save search
+  const gsSave = $('gs-save');
+  if (gsSave) {
+    gsSave.addEventListener('click', async function() {
+      const name = ($('gs-save-name').value || '').trim();
+      if (!name) { showError('Enter a name for the saved search.'); return; }
+      const search = { name: name, query: gsState.query, filters: Object.assign({}, gsState.filters) };
+      const response = await sendToWorker({ type: 'SAVE_SEARCH', search: search });
+      if (response.ok) {
+        showSuccess('Search saved.');
+        $('gs-save-name').value = '';
+        refreshSavedSearches();
+      } else {
+        showError(response.error || 'Save failed.');
+      }
+    });
+  }
+}
+
 function init() {
+
+
 
 
 
@@ -963,6 +1165,9 @@ function init() {
 
   // Wire up analytics, sessions, and backup.
   initAnalytics();
+
+  // Wire up global search and data intelligence.
+  initGlobalSearch();
 
   // Wire up the Email Manager.
   initEmailManager();
