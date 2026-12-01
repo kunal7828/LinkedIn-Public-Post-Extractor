@@ -163,7 +163,10 @@
         // Stop and forget the running scan first, otherwise it keeps
         // appending into (and re-persisting) storage we just wiped.
         manager.reset();
-        await Storage.clearAll();
+        const cleared = await Storage.clearAll();
+        if (!cleared) {
+          return { ok: false, error: 'Failed to clear results from storage. Please try again.' };
+        }
         return { ok: true };
       }
 

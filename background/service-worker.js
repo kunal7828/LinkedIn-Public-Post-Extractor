@@ -382,7 +382,11 @@ async function handleClear() {
       Logger.warn('[ServiceWorker] clear handoff failed:', error?.message || error);
     }
   }
-  await Storage.clearAll();
+  const cleared = await Storage.clearAll();
+  if (!cleared) {
+    return { ok: false, error: 'Failed to clear results from storage. Please try again.' };
+  }
+  return { ok: true };
 }
 
 /**
@@ -514,8 +518,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
 
         case 'CLEAR_RESULTS':
-          await handleClear();
-          sendResponse({ ok: true });
+          const clearResult = await handleClear();
+          sendResponse(clearResult.ok ? { ok: true } : { ok: false, error: clearResult.error });
           break;
 
         case 'GET_STATUS': {

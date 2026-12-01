@@ -179,8 +179,11 @@
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       const req = store.add(record);
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      let result = null;
+      req.onsuccess = () => { result = req.result; };
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('add transaction aborted'));
     })));
   }
 
@@ -189,8 +192,10 @@
       const tx = db.transaction(STORE, 'readwrite');
       const store = tx.objectStore(STORE);
       const req = store.clear();
-      req.onsuccess = () => resolve();
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => { /* wait for tx.oncomplete */ };
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error('clear transaction aborted'));
     })));
   }
 
@@ -410,15 +415,32 @@
   }
 
   async function clearAll() {
-    try {await idbClear();} catch (error) {logError('[Storage] idb clear failed:', error?.message || error);}
+    let cleared = false;
+    try {
+      await idbClear();
+      const remaining = await idbCount().catch(() => -1);
+      if (remaining > 0) {
+        logError('[Storage] idbClear reported success but store still has', remaining, 'records');
+        throw new Error('IndexedDB clear verification failed: ' + remaining + ' records remain');
+      }
+      cleared = true;
+    } catch (error) {
+      logError('[Storage] idb clear failed:', error?.message || error);
+    }
+    if (!cleared) {
+      logError('[Storage] clearAll aborted: IndexedDB deletion did not complete');
+      return false;
+    }
     cache.records = [];
     cache.loaded = true;
     cache.version = 0;
     cache.dedupeKeys = new Set();
+    cache.degraded = false;
     if (hasChromeStorage()) {
       await chrome.storage.local.set({ [VERSION_KEY]: 0 });
       await chrome.storage.local.remove([STATE_KEY, RESULTS_KEY_LEGACY]);
     }
+    return true;
   }
 
   /* ------------------------------------------------------------------ */

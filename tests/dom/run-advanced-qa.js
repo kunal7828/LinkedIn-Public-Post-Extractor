@@ -120,13 +120,21 @@ class FakeIDBDatabase {
   transaction(storeNames, _mode) {
     const names = Array.isArray(storeNames) ? storeNames : [storeNames];
     const stores = names.map((n) => this._stores.get(n));
-    return {
+    const tx = {
       objectStore: (name) => this._stores.get(name),
       oncomplete: null,
       onerror: null,
       onabort: null,
       _stores: stores,
+      _fired: false,
     };
+    setTimeout(() => {
+      if (tx.oncomplete && !tx._fired) {
+        tx._fired = true;
+        tx.oncomplete();
+      }
+    }, 10);
+    return tx;
   }
   close() {}
 }
@@ -142,6 +150,10 @@ class FakeIndexedDB {
         this._version = version;
         if (req.onupgradeneeded) {
           req.result = this._db;
+          // Provide a transaction for upgrade (matches browser behavior)
+          req.transaction = this._db.transaction(['_upgrade'], 'versionchange');
+          // Actually, versionchange transaction is special; just provide objectStore access
+          req.transaction = { objectStore: (name) => this._db._stores.get(name) || this._db.createObjectStore(name, { keyPath: 'id', autoIncrement: true }) };
           req.onupgradeneeded({ target: req });
         }
       }
@@ -434,6 +446,26 @@ async function main() {
     console.log('  Backup of ' + (await Storage.getResults()).length + ' records: ' + time + 'ms, size=' + (backup.length / 1024).toFixed(1) + 'KB');
     const data = JSON.parse(backup);
     assert(data.results.length >= 1003, 'backup contains all records');
+  });
+
+  // === Clear Results persistence test (regression for email count reset bug) ===
+  await test('Clear Results: IndexedDB actually cleared (not just cache)', async () => {
+    // Seed data
+    await Storage.appendResult({ postId: 'cr-1', postUrl: 'https://li.com/cr-1', authorName: 'X', postText: 'text', emails: ['a@b.com'], email: 'a@b.com', searchKeyword: 'test', extractedAt: new Date().toISOString(), isHiring: false });
+    const before = (await Storage.getResults()).length;
+    assert(before >= 1, 'data seeded');
+
+    const cleared = await Storage.clearAll();
+    assert(cleared === true, 'clearAll returned true');
+
+    // Verify IndexedDB is actually empty (not just cache)
+    const after = await Storage.getResults();
+    assertEqual(after.length, 0, 'IndexedDB cleared');
+
+    // Verify state reset
+    const state = await Storage.getState();
+    assertEqual(state.emailsFound, 0, 'emailsFound reset');
+    assertEqual(state.uniqueRecords, 0, 'uniqueRecords reset');
   });
 
   // Cleanup
