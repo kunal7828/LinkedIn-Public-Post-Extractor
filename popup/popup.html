@@ -96,6 +96,75 @@
     </div>
   </section>
 
+  <section class="card analytics-card" aria-label="Analytics dashboard">
+    <button class="email-toggle" id="analytics-toggle" type="button" aria-expanded="true" aria-controls="analytics-body">
+      <span class="email-toggle-title">ANALYTICS DASHBOARD
+        <span class="email-count-pill" id="analytics-total-posts" title="Total posts">0</span>
+      </span>
+      <svg class="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body" id="analytics-body" role="region" aria-label="Analytics">
+      <div class="analytics-grid" id="analytics-grid">
+        <div class="analytics-card-item"><span class="analytics-value" id="an-total-posts">0</span><span class="analytics-label">Posts</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-total-emails">0</span><span class="analytics-label">Emails</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-total-authors">0</span><span class="analytics-label">Authors</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-total-hiring">0</span><span class="analytics-label">Hiring</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-total-sessions">0</span><span class="analytics-label">Sessions</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-today">0</span><span class="analytics-label">Today</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-week">0</span><span class="analytics-label">Week</span></div>
+        <div class="analytics-card-item"><span class="analytics-value" id="an-completed">0</span><span class="analytics-label">Done</span></div>
+      </div>
+      <div class="analytics-chart-wrap">
+        <canvas id="analytics-chart" width="340" height="100" aria-label="Daily extraction activity"></canvas>
+      </div>
+      <div class="email-meta-row" id="analytics-meta">
+        <span id="analytics-keywords">0 keywords</span>
+        <span id="analytics-storage" class="email-filter-label" hidden></span>
+      </div>
+    </div>
+  </section>
+
+  <section class="card email-card" aria-label="Session history">
+    <button class="email-toggle" id="sessions-toggle" type="button" aria-expanded="false" aria-controls="sessions-body">
+      <span class="email-toggle-title">EXTRACTION HISTORY
+        <span class="email-count-pill" id="sessions-count" title="Sessions">0</span>
+      </span>
+      <svg class="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body collapsed" id="sessions-body" role="region" aria-label="Session history">
+      <div class="sessions-list" id="sessions-list"></div>
+      <div class="email-meta-row">
+        <span id="sessions-info">0 sessions</span>
+        <button id="btn-sessions-clear" class="btn btn-ghost btn-email-clear" type="button" disabled>Clear All Sessions</button>
+      </div>
+    </div>
+  </section>
+
+  <section class="card email-card" aria-label="Data management">
+    <button class="email-toggle" id="backup-toggle" type="button" aria-expanded="false" aria-controls="backup-body">
+      <span class="email-toggle-title">DATA MANAGEMENT
+        <span class="email-count-pill" id="backup-storage" title="Storage">0 MB</span>
+      </span>
+      <svg class="email-chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true" focusable="false">
+        <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+    </button>
+    <div class="email-body collapsed" id="backup-body" role="region" aria-label="Data management">
+      <div class="controls-row email-btn-row">
+        <button id="btn-backup" class="btn btn-export" type="button">Backup (JSON)</button>
+        <button id="btn-restore" class="btn btn-export" type="button">Restore</button>
+      </div>
+      <input type="file" id="backup-file" accept="application/json" hidden>
+      <div class="email-meta-row">
+        <span id="backup-status">Ready</span>
+      </div>
+    </div>
+  </section>
+
   <section class="card email-card" aria-label="Clean email list">
     <button class="email-toggle" id="email-toggle" type="button" aria-expanded="true" aria-controls="email-body">
       <span class="email-toggle-title">CLEAN EMAIL LIST

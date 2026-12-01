@@ -58,6 +58,7 @@
       this._settings = { ...Storage.DEFAULT_SETTINGS };
       this._currentAuthor = '';
       this._tabId = null;
+      this._sessionId = null;
     }
 
     get tabId() { return this._tabId; }
@@ -129,6 +130,7 @@
       this._resetting = true;
       if (this._abortController) {this._abortController.abort();}
       this._abortController = null;
+      this._sessionId = null;
       this._processed.clear();
       this._processedOrder = [];
       this._processedDirty = false;
@@ -412,6 +414,8 @@
       this._paused = false;
       this._resetting = false;
       this._abortController = new AbortController();
+      this._sessionStart = Date.now();
+      this._sessionId = null;
 
       try {
         await this.init();
@@ -444,6 +448,19 @@
           scanTabId: this._tabId,
           scrollCount: 0
         });
+
+        // Create session record for history
+        try {
+          const session = await (Storage.createSession ? Storage.createSession({
+            keyword: Helpers.searchKeywordFromUrl(global.location?.href || ''),
+            startedAt: new Date().toISOString(),
+            status: 'RUNNING',
+            postsDiscovered: 0,
+            postsProcessed: 0,
+            emailsFound: 0,
+          }) : null);
+          this._sessionId = session ? session.sessionId : null;
+        } catch (e) { Logger.debug('[ScrollManager] session creation failed:', e?.message || e); }
 
         const scrollLimit = Math.max(1, Math.min(1000, Number(this._settings.scrollLimit) || DEFAULT_SCROLL_LIMIT));
         const scrollDelay = Math.max(500, Math.min(10000, Number(this._settings.scrollDelay) || DEFAULT_SCROLL_DELAY));
@@ -507,6 +524,19 @@
             scanTabId: null,
             inFlightRecord: null
           });
+          // Update session record
+          if (this._sessionId && Storage.updateSession) {
+            try {
+              await Storage.updateSession(this._sessionId, {
+                status: finalStatus,
+                completedAt: new Date().toISOString(),
+                postsDiscovered: this._foundMax,
+                postsProcessed: this._processed.size,
+                emailsFound: finalResults.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length,
+                duration: Date.now() - new Date(this._sessionStart || Date.now()).getTime(),
+              });
+            } catch (e) { Logger.debug('[ScrollManager] session update failed:', e?.message || e); }
+          }
         }
         Logger.info(`[ScrollManager] finished (${finalStatus})`);
       } catch (error) {

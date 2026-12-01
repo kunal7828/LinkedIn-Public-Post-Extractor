@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Public Post Extractor",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "User-triggered extractor for publicly visible LinkedIn search-result posts. No private data discovery, no LinkedIn actions.",
   "permissions": [
     "storage",

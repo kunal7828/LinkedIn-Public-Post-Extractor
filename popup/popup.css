@@ -520,6 +520,103 @@ body {
   cursor: pointer;
 }
 
+/* ---------- Analytics grid ---------- */
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.analytics-card-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 4px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.analytics-value {
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: var(--primary);
+}
+
+.analytics-label {
+  font-size: 9px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  margin-top: 2px;
+}
+
+.analytics-chart-wrap {
+  margin: 8px 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fbfdfe;
+  overflow: hidden;
+}
+
+.analytics-chart-wrap canvas {
+  display: block;
+  width: 100%;
+  height: 100px;
+}
+
+.sessions-list {
+  max-height: 160px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fbfdfe;
+  margin-bottom: 6px;
+}
+
+.session-item {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 0.1s;
+}
+
+.session-item:hover {
+  background: #f1f5f9;
+}
+
+.session-item:last-child {
+  border-bottom: none;
+}
+
+.session-item .session-kw {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.session-item .session-meta {
+  color: var(--text-muted);
+  font-size: 10px;
+  margin-top: 2px;
+}
+
+.session-item .session-status {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+
+.session-item .session-status.COMPLETED { background: #dcfce7; color: var(--success); }
+.session-item .session-status.RUNNING { background: #dcfce7; color: var(--success); }
+.session-item .session-status.STOPPED { background: #fef3c7; color: var(--warning); }
+.session-item .session-status.ERROR { background: #fee2e2; color: var(--danger); }
+
 /* ---------- Footer ---------- */
 .app-footer {
   font-size: 10.5px;

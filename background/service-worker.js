@@ -554,6 +554,58 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'GET_SESSIONS': {
+          const sessions = await Storage.listSessions();
+          sendResponse({ ok: true, sessions });
+          break;
+        }
+
+        case 'GET_SESSION': {
+          const session = await Storage.getSession(message.sessionId);
+          sendResponse({ ok: true, session });
+          break;
+        }
+
+        case 'DELETE_SESSION': {
+          await Storage.deleteSession(message.sessionId);
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'CLEAR_SESSIONS': {
+          await Storage.clearSessions();
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'GET_ANALYTICS': {
+          const analytics = await Storage.getAnalytics();
+          sendResponse({ ok: true, analytics });
+          break;
+        }
+
+        case 'EXPORT_BACKUP': {
+          const backup = await Storage.exportBackup();
+          sendResponse({ ok: true, backup });
+          break;
+        }
+
+        case 'IMPORT_BACKUP': {
+          try {
+            const result = await Storage.importBackup(message.backup);
+            sendResponse({ ok: true, ...result });
+          } catch (error) {
+            sendResponse({ ok: false, error: String(error?.message || error) });
+          }
+          break;
+        }
+
+        case 'GET_STORAGE_USAGE': {
+          const usage = await Storage.getStorageUsage();
+          sendResponse({ ok: true, usage });
+          break;
+        }
+
         case 'CLEAR_EMAILS': {
           // Strip only email payloads; post records and dedupe keys are kept.
           await Storage.clearEmails();

@@ -170,6 +170,8 @@ async function pollStatus() {
   if (response.ok || response.status) {
     renderStatus(response);
   }
+  // Refresh analytics (cached, max every 2s).
+  refreshAnalytics();
 }
 
 /* ================================================================== */
@@ -470,7 +472,232 @@ function persistSettings() {
   sendToWorker({ type: 'SAVE_SETTINGS', settings });
 }
 
+/* ================================================================== */
+/* ANALYTICS + SESSIONS + BACKUP (v3.2.0)                             */
+/* ================================================================== */
+
+const analyticsState = { data: null, lastFetch: 0 };
+
+async function refreshAnalytics() {
+  const now = Date.now();
+  if (analyticsState.data && (now - analyticsState.lastFetch) < 2000) { return; }
+  const response = await sendToWorker({ type: 'GET_ANALYTICS' });
+  if (response && response.ok && response.analytics) {
+    analyticsState.data = response.analytics;
+    analyticsState.lastFetch = now;
+    renderAnalytics(analyticsState.data);
+  }
+}
+
+function renderAnalytics(a) {
+  if (!a) { return; }
+  $('an-total-posts').textContent = formatNumber(a.totalPosts || 0);
+  $('an-total-emails').textContent = formatNumber(a.totalEmails || 0);
+  $('an-total-authors').textContent = formatNumber(a.totalAuthors || 0);
+  $('an-total-hiring').textContent = formatNumber(a.totalHiring || 0);
+  $('an-total-sessions').textContent = formatNumber(a.totalSessions || 0);
+  $('an-today').textContent = formatNumber(a.todayCount || 0);
+  $('an-week').textContent = formatNumber(a.weekCount || 0);
+  $('an-completed').textContent = formatNumber(a.completedSessions || 0);
+  $('analytics-total-posts').textContent = formatNumber(a.totalPosts || 0);
+  $('analytics-keywords').textContent = (a.keywordStats || []).length + ' keyword' + ((a.keywordStats || []).length === 1 ? '' : 's');
+
+  drawBarChart('analytics-chart', (a.dailyActivity || []).map(function(d) { return d.count; }), (a.dailyActivity || []).map(function(d) { return d.date.slice(5); }));
+
+  sendToWorker({ type: 'GET_STORAGE_USAGE' }).then(function(resp) {
+    if (resp && resp.ok && resp.usage) {
+      $('analytics-storage').textContent = resp.usage.estimatedMB + ' MB';
+      $('analytics-storage').hidden = false;
+      $('backup-storage').textContent = resp.usage.estimatedMB + ' MB';
+    }
+  });
+}
+
+function drawBarChart(canvasId, values, labels) {
+  const canvas = $(canvasId);
+  if (!canvas) { return; }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) { return; }
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  if (!values || values.length === 0) { return; }
+  const max = Math.max(1, Math.max.apply(null, values));
+  const barW = Math.max(2, (w - 20) / values.length);
+  const gap = 1;
+  ctx.fillStyle = '#0a66c2';
+  for (let i = 0; i < values.length; i++) {
+    const barH = (values[i] / max) * (h - 20);
+    const x = 10 + i * (barW + gap);
+    const y = h - 10 - barH;
+    ctx.fillRect(x, y, barW - gap, barH);
+  }
+  ctx.fillStyle = '#5c6b7a';
+  ctx.font = '8px sans-serif';
+  ctx.textAlign = 'center';
+  for (let i = 0; i < labels.length; i += 2) {
+    const x = 10 + i * (barW + gap) + (barW - gap) / 2;
+    ctx.fillText(labels[i], x, h - 1);
+  }
+}
+
+const sessionsState = { list: [], filter: '' };
+
+async function refreshSessions() {
+  const response = await sendToWorker({ type: 'GET_SESSIONS' });
+  if (response && response.ok) {
+    sessionsState.list = response.sessions || [];
+    renderSessions();
+  }
+}
+
+function renderSessions() {
+  const container = $('sessions-list');
+  const query = sessionsState.filter.trim().toLowerCase();
+  let filtered = sessionsState.list;
+  if (query) {
+    filtered = filtered.filter(function(s) { return (s.keyword || '').toLowerCase().includes(query); });
+  }
+  container.innerHTML = '';
+  if (filtered.length === 0) {
+    container.innerHTML = '<div class="session-item"><span class="session-meta">No sessions found.</span></div>';
+  } else {
+    for (const s of filtered.slice(0, 20)) {
+      const div = document.createElement('div');
+      div.className = 'session-item';
+      div.innerHTML = '<span class="session-kw">' + escapeHtmlSimple(s.keyword || 'unknown') + '</span>' +
+        '<span class="session-status ' + (s.status || 'COMPLETED') + '">' + (s.status || 'COMPLETED') + '</span>' +
+        '<div class="session-meta">' + (s.startedAt ? new Date(s.startedAt).toLocaleString() : '') +
+        ' | Posts: ' + (s.postsProcessed || 0) + ' | Emails: ' + (s.emailsFound || 0) +
+        (s.duration ? ' | ' + Math.round(s.duration / 1000) + 's' : '') + '</div>';
+      container.appendChild(div);
+    }
+  }
+  $('sessions-count').textContent = formatNumber(sessionsState.list.length);
+  $('sessions-info').textContent = sessionsState.list.length + ' session' + (sessionsState.list.length === 1 ? '' : 's');
+  $('btn-sessions-clear').disabled = sessionsState.list.length === 0;
+}
+
+function escapeHtmlSimple(str) {
+  return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+async function handleBackup() {
+  const response = await sendToWorker({ type: 'EXPORT_BACKUP' });
+  if (!response.ok) { showError(response.error || 'Backup failed.'); return; }
+  const blob = new Blob([response.backup], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'omnimind-backup-' + new Date().toISOString().slice(0, 10) + '.json';
+  a.click();
+  URL.revokeObjectURL(url);
+  showSuccess('Backup downloaded.');
+  refreshStorageUsage();
+}
+
+async function handleRestore(file) {
+  if (!file) { return; }
+  const reader = new FileReader();
+  reader.onload = async function(e) {
+    try {
+      const backup = e.target.result;
+      const response = await sendToWorker({ type: 'IMPORT_BACKUP', backup: backup });
+      if (response.ok) {
+        showSuccess('Restored: ' + (response.added || 0) + ' records added, ' + (response.skipped || 0) + ' skipped.');
+        refreshAnalytics();
+        refreshSessions();
+        refreshEmails();
+        pollStatus();
+      } else {
+        showError(response.error || 'Restore failed.');
+      }
+    } catch (err) {
+      showError('Restore failed: ' + String(err?.message || err));
+    }
+  };
+  reader.readAsText(file);
+}
+
+async function refreshStorageUsage() {
+  const response = await sendToWorker({ type: 'GET_STORAGE_USAGE' });
+  if (response && response.ok && response.usage) {
+    $('backup-storage').textContent = response.usage.estimatedMB + ' MB';
+  }
+}
+
+function initAnalytics() {
+  const analyticsToggle = $('analytics-toggle');
+  if (analyticsToggle) {
+    analyticsToggle.addEventListener('click', function() {
+      const expanded = analyticsToggle.getAttribute('aria-expanded') === 'true';
+      $('analytics-body').classList.toggle('collapsed', expanded);
+      analyticsToggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshAnalytics(); }
+    });
+  }
+
+  const sessionsToggle = $('sessions-toggle');
+  if (sessionsToggle) {
+    sessionsToggle.addEventListener('click', function() {
+      const expanded = sessionsToggle.getAttribute('aria-expanded') === 'true';
+      $('sessions-body').classList.toggle('collapsed', expanded);
+      sessionsToggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshSessions(); }
+    });
+  }
+
+  const backupToggle = $('backup-toggle');
+  if (backupToggle) {
+    backupToggle.addEventListener('click', function() {
+      const expanded = backupToggle.getAttribute('aria-expanded') === 'true';
+      $('backup-body').classList.toggle('collapsed', expanded);
+      backupToggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshStorageUsage(); }
+    });
+  }
+
+  const sessionsSearch = $('sessions-search');
+  if (sessionsSearch) {
+    sessionsSearch.addEventListener('input', function(e) {
+      sessionsState.filter = e.target.value || '';
+      renderSessions();
+    });
+  }
+
+  const btnClearSessions = $('btn-sessions-clear');
+  if (btnClearSessions) {
+    btnClearSessions.addEventListener('click', async function() {
+      if (!window.confirm('Clear all session history? Extracted records are kept.')) { return; }
+      await sendToWorker({ type: 'CLEAR_SESSIONS' });
+      sessionsState.list = [];
+      renderSessions();
+      showSuccess('Session history cleared.');
+      refreshAnalytics();
+    });
+  }
+
+  const btnBackup = $('btn-backup');
+  if (btnBackup) { btnBackup.addEventListener('click', handleBackup); }
+
+  const btnRestore = $('btn-restore');
+  const backupFile = $('backup-file');
+  if (btnRestore && backupFile) {
+    btnRestore.addEventListener('click', function() { backupFile.click(); });
+    backupFile.addEventListener('change', function(e) {
+      if (e.target.files && e.target.files[0]) {
+        handleRestore(e.target.files[0]);
+        e.target.value = '';
+      }
+    });
+  }
+
+  refreshAnalytics();
+}
+
 function init() {
+
+
   // Version label comes from the manifest so it never drifts.
   try {
     $('app-version').textContent = `v${chrome.runtime.getManifest().version}`;
@@ -518,6 +745,9 @@ function init() {
 
   // Wire up the CLEAN EMAIL LIST console and paint it.
   initEmailConsole();
+
+  // Wire up analytics, sessions, and backup.
+  initAnalytics();
 }
 
 document.addEventListener('DOMContentLoaded', init);
