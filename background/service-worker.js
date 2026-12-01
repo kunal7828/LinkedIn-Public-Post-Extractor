@@ -653,6 +653,90 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'GET_COLLECTIONS': {
+          const collections = await Storage.listCollections();
+          sendResponse({ ok: true, collections });
+          break;
+        }
+
+        case 'CREATE_COLLECTION': {
+          const col = await Storage.createCollection(message.name, message.description);
+          sendResponse({ ok: true, collection: col });
+          break;
+        }
+
+        case 'RENAME_COLLECTION': {
+          const col = await Storage.renameCollection(message.id, message.name);
+          sendResponse({ ok: true, collection: col });
+          break;
+        }
+
+        case 'DELETE_COLLECTION': {
+          await Storage.deleteCollection(message.id);
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'ADD_TO_COLLECTION': {
+          const col = await Storage.addToCollection(message.id, message.postIds);
+          sendResponse({ ok: true, collection: col });
+          break;
+        }
+
+        case 'REMOVE_FROM_COLLECTION': {
+          const col = await Storage.removeFromCollection(message.id, message.postIds);
+          sendResponse({ ok: true, collection: col });
+          break;
+        }
+
+        case 'GET_COLLECTION_STATS': {
+          const stats = await Storage.getCollectionStats(message.id);
+          sendResponse({ ok: true, stats });
+          break;
+        }
+
+        case 'ARCHIVE_SESSION': {
+          const archived = await Storage.archiveSession(message.sessionId);
+          sendResponse({ ok: true, session: archived });
+          break;
+        }
+
+        case 'LIST_ARCHIVED_SESSIONS': {
+          const sessions = await Storage.listArchivedSessions();
+          sendResponse({ ok: true, sessions });
+          break;
+        }
+
+        case 'RESTORE_ARCHIVED_SESSION': {
+          const session = await Storage.restoreArchivedSession(message.sessionId);
+          sendResponse({ ok: true, session });
+          break;
+        }
+
+        case 'DELETE_ARCHIVED_SESSION': {
+          await Storage.deleteArchivedSession(message.sessionId);
+          sendResponse({ ok: true });
+          break;
+        }
+
+        case 'GET_DATA_QUALITY': {
+          const quality = await Storage.getDataQuality();
+          sendResponse({ ok: true, quality });
+          break;
+        }
+
+        case 'BULK_REMOVE_RECORDS': {
+          const result = await Storage.bulkRemoveRecords(message.postIds);
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
+        case 'FIND_DUPLICATES': {
+          const result = await Storage.findDuplicates();
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
         case 'CLEAR_EMAILS': {
           // Strip only email payloads; post records and dedupe keys are kept.
           await Storage.clearEmails();

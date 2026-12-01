@@ -24,10 +24,12 @@
   const NS = (global.LLPE = global.LLPE || {});
 
   const DB_NAME = 'llpe';
-  const DB_VERSION = 3;
+  const DB_VERSION = 4;
   const STORE = 'results';
   const SESSIONS_STORE = 'sessions';
   const SAVED_SEARCHES_STORE = 'saved_searches';
+  const COLLECTIONS_STORE = 'collections';
+  const ARCHIVED_SESSIONS_STORE = 'archived_sessions';
   const RESULTS_KEY_LEGACY = 'llpe_results_v30';
   const STATE_KEY = 'llpe_state_v30';
   const SETTINGS_KEY = 'llpe_settings_v30';
@@ -112,6 +114,18 @@
           const ssStore = db.createObjectStore(SAVED_SEARCHES_STORE, { keyPath: 'id' });
           ssStore.createIndex('name', 'name', { unique: false });
           ssStore.createIndex('createdAt', 'createdAt', { unique: false });
+        }
+        // v4: collections store
+        if (!db.objectStoreNames.contains(COLLECTIONS_STORE)) {
+          const cStore = db.createObjectStore(COLLECTIONS_STORE, { keyPath: 'id' });
+          cStore.createIndex('name', 'name', { unique: false });
+          cStore.createIndex('createdAt', 'createdAt', { unique: false });
+        }
+        // v4: archived sessions store
+        if (!db.objectStoreNames.contains(ARCHIVED_SESSIONS_STORE)) {
+          const aStore = db.createObjectStore(ARCHIVED_SESSIONS_STORE, { keyPath: 'sessionId' });
+          aStore.createIndex('keyword', 'keyword', { unique: false });
+          aStore.createIndex('startedAt', 'startedAt', { unique: false });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -1055,6 +1069,277 @@
     return JSON.stringify(records || [], null, 2);
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Collections (v3.5.0)                                               */
+  /* ------------------------------------------------------------------ */
+  function idbCollectionsGetAll() {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(COLLECTIONS_STORE)) {resolve([]); return;}
+      const tx = db.transaction(COLLECTIONS_STORE, 'readonly');
+      const store = tx.objectStore(COLLECTIONS_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbCollectionPut(col) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(COLLECTIONS_STORE, 'readwrite');
+      const store = tx.objectStore(COLLECTIONS_STORE);
+      const req = store.put(col);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbCollectionDelete(id) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(COLLECTIONS_STORE)) {resolve(); return;}
+      const tx = db.transaction(COLLECTIONS_STORE, 'readwrite');
+      const store = tx.objectStore(STORE);
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  async function createCollection(name, description) {
+    const col = { id: 'col-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8), name: String(name || '').trim(), description: String(description || '').trim(), postIds: [], createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+    try { await idbCollectionPut(col); } catch (e) { logError('[Storage] createCollection failed:', e?.message || e); }
+    await bumpVersion();
+    return col;
+  }
+
+  async function listCollections() {
+    return (await idbCollectionsGetAll().catch(() => [])).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  }
+
+  async function getCollection(id) {
+    const all = await idbCollectionsGetAll().catch(() => []);
+    return all.find((c) => c.id === id) || null;
+  }
+
+  async function renameCollection(id, newName) {
+    const col = await getCollection(id);
+    if (!col) { return null; }
+    col.name = String(newName || '').trim();
+    col.updatedAt = new Date().toISOString();
+    try { await idbCollectionPut(col); } catch (e) { logError('[Storage] renameCollection failed:', e?.message || e); }
+    await bumpVersion();
+    return col;
+  }
+
+  async function deleteCollection(id) {
+    try { await idbCollectionDelete(id); } catch (e) { logError('[Storage] deleteCollection failed:', e?.message || e); }
+    await bumpVersion();
+    return true;
+  }
+
+  async function addToCollection(collectionId, postIds) {
+    const col = await getCollection(collectionId);
+    if (!col) { return null; }
+    const ids = Array.isArray(postIds) ? postIds : [postIds];
+    const set = new Set(col.postIds || []);
+    for (const id of ids) { set.add(id); }
+    col.postIds = Array.from(set);
+    col.updatedAt = new Date().toISOString();
+    try { await idbCollectionPut(col); } catch (e) { logError('[Storage] addToCollection failed:', e?.message || e); }
+    await bumpVersion();
+    return col;
+  }
+
+  async function removeFromCollection(collectionId, postIds) {
+    const col = await getCollection(collectionId);
+    if (!col) { return null; }
+    const ids = new Set(Array.isArray(postIds) ? postIds : [postIds]);
+    col.postIds = (col.postIds || []).filter((id) => !ids.has(id));
+    col.updatedAt = new Date().toISOString();
+    try { await idbCollectionPut(col); } catch (e) { logError('[Storage] removeFromCollection failed:', e?.message || e); }
+    await bumpVersion();
+    return col;
+  }
+
+  async function getCollectionStats(collectionId) {
+    const col = await getCollection(collectionId);
+    if (!col) { return null; }
+    const results = await getResults();
+    const posts = results.filter((r) => (col.postIds || []).includes(r.postId));
+    const emails = new Set();
+    let hiring = 0;
+    for (const r of posts) {
+      if (Array.isArray(r.emails)) { r.emails.forEach((e) => { if (e) emails.add(String(e).toLowerCase()); }); }
+      if (r.email) { emails.add(String(r.email).toLowerCase()); }
+      if (r.isHiring) { hiring++; }
+    }
+    return { collectionId, name: col.name, totalPosts: posts.length, uniqueEmails: emails.size, hiringPosts: hiring, postIds: col.postIds || [] };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Archive sessions (v3.5.0)                                           */
+  /* ------------------------------------------------------------------ */
+  function idbArchivedGetAll() {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(ARCHIVED_SESSIONS_STORE)) {resolve([]); return;}
+      const tx = db.transaction(ARCHIVED_SESSIONS_STORE, 'readonly');
+      const store = tx.objectStore(ARCHIVED_SESSIONS_STORE);
+      const req = store.getAll();
+      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbArchivedPut(s) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      const tx = db.transaction(ARCHIVED_SESSIONS_STORE, 'readwrite');
+      const store = tx.objectStore(ARCHIVED_SESSIONS_STORE);
+      const req = store.put(s);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  function idbArchivedDelete(id) {
+    return openDB().then((db) => new Promise((resolve, reject) => {
+      if (!db.objectStoreNames.contains(ARCHIVED_SESSIONS_STORE)) {resolve(); return;}
+      const tx = db.transaction(ARCHIVED_SESSIONS_STORE, 'readwrite');
+      const store = tx.objectStore(ARCHIVED_SESSIONS_STORE);
+      const req = store.delete(id);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    }));
+  }
+
+  async function archiveSession(sessionId) {
+    const session = await getSession(sessionId);
+    if (!session) { return null; }
+    const archived = Object.assign({}, session, { archivedAt: new Date().toISOString(), originalStatus: session.status });
+    try { await idbArchivedPut(archived); } catch (e) { logError('[Storage] archiveSession failed:', e?.message || e); }
+    await deleteSession(sessionId);
+    return archived;
+  }
+
+  async function listArchivedSessions() {
+    return (await idbArchivedGetAll().catch(() => [])).sort((a, b) => String(b.archivedAt || '').localeCompare(String(a.archivedAt || '')));
+  }
+
+  async function restoreArchivedSession(sessionId) {
+    const all = await idbArchivedGetAll().catch(() => []);
+    const session = all.find((s) => s.sessionId === sessionId);
+    if (!session) { return null; }
+    const restored = Object.assign({}, session);
+    delete restored.archivedAt;
+    delete restored.originalStatus;
+    restored.status = restored.originalStatus || 'COMPLETED';
+    try { await idbSessionPut(restored); } catch (e) { logError('[Storage] restoreArchivedSession failed:', e?.message || e); }
+    await idbArchivedDelete(sessionId);
+    await bumpVersion();
+    return restored;
+  }
+
+  async function deleteArchivedSession(sessionId) {
+    try { await idbArchivedDelete(sessionId); } catch (e) { logError('[Storage] deleteArchivedSession failed:', e?.message || e); }
+    await bumpVersion();
+    return true;
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Data quality (v3.5.0)                                              */
+  /* ------------------------------------------------------------------ */
+  async function getDataQuality() {
+    const results = await getResults();
+    const total = results.length;
+    if (total === 0) {
+      return { total: 0, duplicates: 0, missingAuthor: 0, missingPermalink: 0, invalidEmails: 0, incomplete: 0, score: 100, issues: [] };
+    }
+    const issues = [];
+    // Duplicate detection
+    const seen = new Set();
+    let duplicates = 0;
+    const deduper = NS.Deduplicator;
+    for (const r of results) {
+      const key = deduper ? deduper.buildDedupeKey(r) : (r.postId || r.postUrl);
+      if (seen.has(key)) { duplicates++; issues.push({ type: 'duplicate', postId: r.postId, key }); }
+      else { seen.add(key); }
+    }
+    // Missing author
+    let missingAuthor = 0;
+    for (const r of results) {
+      if (!r.authorName || !r.authorName.trim()) { missingAuthor++; issues.push({ type: 'missing_author', postId: r.postId }); }
+    }
+    // Missing permalink
+    let missingPermalink = 0;
+    for (const r of results) {
+      if (!r.postUrl || !r.postUrl.trim()) { missingPermalink++; issues.push({ type: 'missing_permalink', postId: r.postId }); }
+    }
+    // Invalid emails
+    const cleaner = NS.EmailCleaner;
+    let invalidEmails = 0;
+    for (const r of results) {
+      const emails = [...(Array.isArray(r.emails) ? r.emails : []), ...(r.email ? [r.email] : [])];
+      for (const e of emails) {
+        if (cleaner && !cleaner.isValidEmail(e)) { invalidEmails++; issues.push({ type: 'invalid_email', postId: r.postId, email: e }); }
+      }
+    }
+    // Incomplete records (missing postText)
+    let incomplete = 0;
+    for (const r of results) {
+      if (!r.postText || r.postText.trim().length < 10) { incomplete++; issues.push({ type: 'incomplete', postId: r.postId }); }
+    }
+
+    const problemCount = duplicates + missingAuthor + missingPermalink + invalidEmails + incomplete;
+    const score = Math.max(0, Math.round(100 - (problemCount / total) * 100));
+
+    return { total, duplicates, missingAuthor, missingPermalink, invalidEmails, incomplete, score, issues: issues.slice(0, 50) };
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Bulk operations (v3.5.0)                                           */
+  /* ------------------------------------------------------------------ */
+  async function bulkRemoveRecords(postIds) {
+    const ids = new Set(Array.isArray(postIds) ? postIds : [postIds]);
+    if (ids.size === 0) { return { removed: 0 }; }
+    let removed = 0;
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        const req = store.openCursor();
+        req.onsuccess = (event) => {
+          const cursor = event.target.result;
+          if (!cursor) { return; }
+          const value = cursor.value || {};
+          if (ids.has(value.postId) || ids.has(value.id)) {
+            cursor.delete();
+            removed++;
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (error) {
+      logError('[Storage] bulkRemoveRecords failed:', error?.message || error);
+    }
+    if (cache.loaded) { cache.loaded = false; }
+    await bumpVersion();
+    return { removed };
+  }
+
+  async function findDuplicates() {
+    const results = await getResults();
+    const groups = {};
+    const deduper = NS.Deduplicator;
+    for (const r of results) {
+      const key = deduper ? deduper.buildDedupeKey(r) : (r.postId || r.postUrl);
+      if (!groups[key]) { groups[key] = []; }
+      groups[key].push(r);
+    }
+    const dupes = Object.values(groups).filter((g) => g.length > 1);
+    return { groups: dupes, totalDuplicates: dupes.reduce((sum, g) => sum + g.length - 1, 0) };
+  }
+
   function watchExternalChanges() {
     if (!hasChromeStorage() || global.__llpeStorageWatched) {return;}
     global.__llpeStorageWatched = true;
@@ -1091,6 +1376,21 @@
     removeEmails,
     removeInvalidEmails,
     restoreEmails,
+    createCollection,
+    listCollections,
+    getCollection,
+    renameCollection,
+    deleteCollection,
+    addToCollection,
+    removeFromCollection,
+    getCollectionStats,
+    archiveSession,
+    listArchivedSessions,
+    restoreArchivedSession,
+    deleteArchivedSession,
+    getDataQuality,
+    bulkRemoveRecords,
+    findDuplicates,
     createSession,
     updateSession,
     getSession,
