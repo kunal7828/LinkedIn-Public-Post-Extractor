@@ -695,7 +695,222 @@ function initAnalytics() {
   refreshAnalytics();
 }
 
+/* ================================================================== */
+/* EMAIL MANAGER (v3.3.0)                                             */
+/* ================================================================== */
+
+const mgrState = {
+  emails: [],
+  selected: new Set(),
+  filter: '',
+  sort: 'alpha',
+  domainFilter: 'all',
+};
+
+const GMAIL_DOMAINS = ['gmail.com', 'googlemail.com'];
+const OUTLOOK_DOMAINS = ['outlook.com', 'hotmail.com', 'live.com', 'msn.com'];
+const YAHOO_DOMAINS = ['yahoo.com', 'yahoo.co.in', 'ymail.com', 'rocketmail.com'];
+
+function getDomain(email) {
+  return (email.split('@')[1] || '').toLowerCase();
+}
+
+function classifyDomain(email) {
+  const d = getDomain(email);
+  if (GMAIL_DOMAINS.includes(d)) { return 'gmail'; }
+  if (OUTLOOK_DOMAINS.includes(d)) { return 'outlook'; }
+  if (YAHOO_DOMAINS.includes(d)) { return 'yahoo'; }
+  return 'corp';
+}
+
+async function refreshMgr() {
+  const response = await sendToWorker({ type: 'GET_EMAILS_WITH_SOURCES' });
+  if (response && response.ok) {
+    mgrState.emails = response.emails || [];
+    renderMgr();
+  }
+}
+
+function getFilteredMgrEmails() {
+  let list = mgrState.emails.slice();
+  const q = mgrState.filter.trim().toLowerCase();
+  if (q) {
+    list = list.filter(function(e) {
+      return e.email.includes(q) || getDomain(e.email).includes(q);
+    });
+  }
+  if (mgrState.domainFilter === 'gmail') { list = list.filter(function(e) { return classifyDomain(e.email) === 'gmail'; }); }
+  else if (mgrState.domainFilter === 'outlook') { list = list.filter(function(e) { return classifyDomain(e.email) === 'outlook'; }); }
+  else if (mgrState.domainFilter === 'yahoo') { list = list.filter(function(e) { return classifyDomain(e.email) === 'yahoo'; }); }
+  else if (mgrState.domainFilter === 'corp') { list = list.filter(function(e) { return classifyDomain(e.email) === 'corp'; }); }
+  else if (mgrState.domainFilter === 'hiring') { list = list.filter(function(e) { return e.hiring; }); }
+
+  if (mgrState.sort === 'alpha') { list.sort(function(a, b) { return a.email.localeCompare(b.email); }); }
+  else if (mgrState.sort === 'domain') { list.sort(function(a, b) { return getDomain(a.email).localeCompare(getDomain(b.email)) || a.email.localeCompare(b.email); }); }
+  else if (mgrState.sort === 'count') { list.sort(function(a, b) { return (b.count || 0) - (a.count || 0); }); }
+
+  return list;
+}
+
+function renderMgr() {
+  const container = $('mgr-list');
+  const filtered = getFilteredMgrEmails();
+  container.innerHTML = '';
+  if (filtered.length === 0) {
+    container.innerHTML = '<div class="session-item"><span class="session-meta">No emails match.</span></div>';
+  } else {
+    for (const e of filtered) {
+      const div = document.createElement('div');
+      div.className = 'session-item';
+      const checked = mgrState.selected.has(e.email) ? 'checked' : '';
+      const domain = getDomain(e.email);
+      div.innerHTML = '<label style="display:flex;align-items:center;gap:6px;cursor:pointer;">' +
+        '<input type="checkbox" class="mgr-cb" data-email="' + escapeHtmlSimple(e.email) + '" ' + checked + '>' +
+        '<span class="session-kw">' + escapeHtmlSimple(e.email) + '</span>' +
+        '</label>' +
+        '<div class="session-meta">' + domain + ' | ' + e.count + ' post' + (e.count === 1 ? '' : 's') +
+        (e.hiring ? ' | Hiring' : '') +
+        (e.authors.length ? ' | ' + escapeHtmlSimple(e.authors[0]) : '') +
+        (e.keywords.length ? ' | ' + escapeHtmlSimple(e.keywords.join(', ')) : '') +
+        '</div>';
+      container.appendChild(div);
+    }
+    container.querySelectorAll('.mgr-cb').forEach(function(cb) {
+      cb.addEventListener('change', function() {
+        const email = cb.getAttribute('data-email');
+        if (cb.checked) { mgrState.selected.add(email); } else { mgrState.selected.delete(email); }
+        updateMgrSelectionUI();
+      });
+    });
+  }
+  $('mgr-count').textContent = formatNumber(mgrState.emails.length);
+  $('mgr-info').textContent = filtered.length + ' of ' + mgrState.emails.length + ' emails';
+  updateMgrSelectionUI();
+}
+
+function updateMgrSelectionUI() {
+  const sel = mgrState.selected.size;
+  const label = $('mgr-selected');
+  if (sel > 0) {
+    label.textContent = sel + ' selected';
+    label.hidden = false;
+  } else {
+    label.hidden = true;
+  }
+  $('mgr-export-sel').disabled = sel === 0;
+  $('mgr-remove-sel').disabled = sel === 0;
+}
+
+function initEmailManager() {
+  const toggle = $('mgr-toggle');
+  if (toggle) {
+    toggle.addEventListener('click', function() {
+      const expanded = toggle.getAttribute('aria-expanded') === 'true';
+      $('mgr-body').classList.toggle('collapsed', expanded);
+      toggle.setAttribute('aria-expanded', String(!expanded));
+      if (!expanded) { refreshMgr(); }
+    });
+  }
+
+  const search = $('mgr-search');
+  if (search) {
+    search.addEventListener('input', function(e) {
+      mgrState.filter = e.target.value || '';
+      renderMgr();
+    });
+  }
+
+  const sort = $('mgr-sort');
+  if (sort) {
+    sort.addEventListener('change', function(e) {
+      mgrState.sort = e.target.value;
+      renderMgr();
+    });
+  }
+
+  const filterMap = { 'mgr-filter-all': 'all', 'mgr-filter-gmail': 'gmail', 'mgr-filter-outlook': 'outlook', 'mgr-filter-yahoo': 'yahoo', 'mgr-filter-corp': 'corp', 'mgr-filter-hiring': 'hiring' };
+  for (const id in filterMap) {
+    const btn = $(id);
+    if (btn) {
+      btn.addEventListener('click', function() {
+        mgrState.domainFilter = filterMap[id];
+        renderMgr();
+      });
+    }
+  }
+
+  $('mgr-select-all').addEventListener('click', function() {
+    const filtered = getFilteredMgrEmails();
+    for (const e of filtered) { mgrState.selected.add(e.email); }
+    renderMgr();
+  });
+
+  $('mgr-deselect-all').addEventListener('click', function() {
+    mgrState.selected.clear();
+    renderMgr();
+  });
+
+  $('mgr-export-sel').addEventListener('click', async function() {
+    const selected = Array.from(mgrState.selected);
+    if (selected.length === 0) { return; }
+    const response = await sendToWorker({ type: 'EXPORT_SELECTED_EMAILS', emails: selected });
+    if (response.ok) { showSuccess('Exported ' + selected.length + ' selected emails.'); }
+    else { showError(response.error || 'Export failed.'); }
+  });
+
+  $('mgr-export-all').addEventListener('click', async function() {
+    const filtered = getFilteredMgrEmails().map(function(e) { return e.email; });
+    const response = await sendToWorker({ type: 'EXPORT_SELECTED_EMAILS', emails: filtered });
+    if (response.ok) { showSuccess('Exported ' + filtered.length + ' emails.'); }
+    else { showError(response.error || 'Export failed.'); }
+  });
+
+  $('mgr-remove-sel').addEventListener('click', async function() {
+    const selected = Array.from(mgrState.selected);
+    if (selected.length === 0) { return; }
+    if (!window.confirm('Remove ' + selected.length + ' email(s) from stored records? Posts are kept.')) { return; }
+    const response = await sendToWorker({ type: 'REMOVE_EMAILS', emails: selected });
+    if (response.ok) {
+      showSuccess('Removed ' + (response.removed || 0) + ' email(s).');
+      mgrState.selected.clear();
+      refreshMgr();
+      refreshEmails();
+      refreshAnalytics();
+    } else {
+      showError(response.error || 'Remove failed.');
+    }
+  });
+
+  $('mgr-remove-invalid').addEventListener('click', async function() {
+    if (!window.confirm('Remove all invalid email payloads from stored records?')) { return; }
+    const response = await sendToWorker({ type: 'REMOVE_INVALID_EMAILS' });
+    if (response.ok) {
+      showSuccess('Removed ' + (response.removed || 0) + ' invalid email(s).');
+      refreshMgr();
+      refreshEmails();
+      refreshAnalytics();
+    } else {
+      showError(response.error || 'Remove failed.');
+    }
+  });
+
+  $('mgr-restore').addEventListener('click', async function() {
+    if (!window.confirm('Restore emails from stored post text?')) { return; }
+    const response = await sendToWorker({ type: 'RESTORE_EMAILS' });
+    if (response.ok) {
+      showSuccess('Restored ' + (response.restored || 0) + ' email(s).');
+      refreshMgr();
+      refreshEmails();
+      refreshAnalytics();
+    } else {
+      showError(response.error || 'Restore failed.');
+    }
+  });
+}
+
 function init() {
+
+
 
 
   // Version label comes from the manifest so it never drifts.
@@ -748,6 +963,9 @@ function init() {
 
   // Wire up analytics, sessions, and backup.
   initAnalytics();
+
+  // Wire up the Email Manager.
+  initEmailManager();
 }
 
 document.addEventListener('DOMContentLoaded', init);

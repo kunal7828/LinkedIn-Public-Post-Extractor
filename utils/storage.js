@@ -614,6 +614,219 @@
     };
   }
 
+  /* ------------------------------------------------------------------ */
+  /* Email management (v3.3.0)                                          */
+  /* ------------------------------------------------------------------ */
+
+  /** Get source records for a specific email address. */
+  async function getEmailDetails(email) {
+    const target = String(email || '').trim().toLowerCase();
+    if (!target) { return []; }
+    const results = await getResults();
+    const out = [];
+    for (const r of results) {
+      const emails = [];
+      if (Array.isArray(r.emails)) { emails.push(...r.emails); }
+      if (r.email) { emails.push(r.email); }
+      const cleaned = emails.map((e) => String(e).trim().toLowerCase());
+      if (cleaned.includes(target)) {
+        out.push({
+          email: target,
+          authorName: r.authorName || '',
+          authorProfileUrl: r.authorProfileUrl || '',
+          postUrl: r.postUrl || '',
+          postId: r.postId || '',
+          searchKeyword: r.searchKeyword || '',
+          extractedAt: r.extractedAt || '',
+          postText: r.postText || '',
+          isHiring: !!r.isHiring,
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Get all emails with their source record counts. */
+  async function getEmailsWithSources() {
+    const results = await getResults();
+    const map = new Map();
+    for (const r of results) {
+      const emails = [];
+      if (Array.isArray(r.emails)) { emails.push(...r.emails); }
+      if (r.email) { emails.push(r.email); }
+      const seen = new Set();
+      for (const raw of emails) {
+        const e = String(raw || '').trim().toLowerCase();
+        if (!e || seen.has(e)) { continue; }
+        seen.add(e);
+        if (!map.has(e)) {
+          map.set(e, {
+            email: e,
+            count: 0,
+            authors: new Set(),
+            keywords: new Set(),
+            hiring: false,
+            firstSeen: r.extractedAt || '',
+            postUrls: [],
+          });
+        }
+        const entry = map.get(e);
+        entry.count++;
+        if (r.authorName) { entry.authors.add(r.authorName); }
+        if (r.searchKeyword) { entry.keywords.add(r.searchKeyword); }
+        if (r.isHiring) { entry.hiring = true; }
+        if (r.postUrl) { entry.postUrls.push(r.postUrl); }
+        if (r.extractedAt && (!entry.firstSeen || r.extractedAt < entry.firstSeen)) {
+          entry.firstSeen = r.extractedAt;
+        }
+      }
+    }
+    // Convert Sets to arrays for serialization
+    return Array.from(map.values()).map((e) => ({
+      email: e.email,
+      count: e.count,
+      authors: Array.from(e.authors),
+      keywords: Array.from(e.keywords),
+      hiring: e.hiring,
+      firstSeen: e.firstSeen,
+      postUrls: e.postUrls,
+    })).sort((a, b) => a.email.localeCompare(b.email));
+  }
+
+  /** Remove specific email payloads from records. */
+  async function removeEmails(emailsToRemove) {
+    const targets = new Set((emailsToRemove || []).map((e) => String(e).trim().toLowerCase()));
+    if (targets.size === 0) { return { removed: 0 }; }
+    let removed = 0;
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        const req = store.openCursor();
+        req.onsuccess = (event) => {
+          const cursor = event.target.result;
+          if (!cursor) { return; }
+          const value = cursor.value || {};
+          let changed = false;
+          if (Array.isArray(value.emails)) {
+            const before = value.emails.length;
+            value.emails = value.emails.filter((e) => !targets.has(String(e).trim().toLowerCase()));
+            if (value.emails.length !== before) { changed = true; removed += (before - value.emails.length); }
+          }
+          if (value.email && targets.has(String(value.email).trim().toLowerCase())) {
+            value.email = value.emails && value.emails.length ? value.emails[0] : '';
+            changed = true;
+            removed++;
+          }
+          if (changed) { cursor.update(value); }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('abort'));
+      });
+    } catch (error) {
+      logError('[Storage] removeEmails failed:', error?.message || error);
+    }
+    // Update cache
+    if (cache.loaded) {
+      cache.records = cache.records.map((r) => {
+        if (Array.isArray(r.emails)) {
+          r.emails = r.emails.filter((e) => !targets.has(String(e).trim().toLowerCase()));
+        }
+        if (r.email && targets.has(String(r.email).trim().toLowerCase())) {
+          r.email = (r.emails && r.emails.length) ? r.emails[0] : '';
+        }
+        return r;
+      });
+    }
+    // Update emailsFound in state
+    try {
+      const results = await getResults();
+      await saveState({ emailsFound: results.filter((r) => (Array.isArray(r.emails) && r.emails.length) || r.email).length });
+    } catch (_e) { /* best effort */ }
+    await bumpVersion();
+    return { removed };
+  }
+
+  /** Restore email payloads from stored post text (re-extract). */
+  async function restoreEmails() {
+    let restored = 0;
+    const deduper = NS.EmailExtractor;
+    if (!deduper || !deduper.extractEmails) { return { restored: 0, error: 'EmailExtractor not available' }; }
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        const req = store.openCursor();
+        req.onsuccess = (event) => {
+          const cursor = event.target.result;
+          if (!cursor) { return; }
+          const value = cursor.value || {};
+          if ((!Array.isArray(value.emails) || value.emails.length === 0) && !value.email) {
+            const emails = deduper.extractEmails((value.postText || '') + '\n' + (value.authorHeadline || ''));
+            if (emails.length > 0) {
+              value.emails = emails;
+              value.email = emails[0];
+              cursor.update(value);
+              restored++;
+            }
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (error) {
+      logError('[Storage] restoreEmails failed:', error?.message || error);
+    }
+    if (cache.loaded) { cache.loaded = false; }
+    await bumpVersion();
+    return { restored };
+  }
+
+  /** Remove invalid email payloads from records. */
+  async function removeInvalidEmails() {
+    const cleaner = NS.EmailCleaner;
+    if (!cleaner || !cleaner.isValidEmail) { return { removed: 0 }; }
+    let removed = 0;
+    try {
+      const db = await openDB();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, 'readwrite');
+        const store = tx.objectStore(STORE);
+        const req = store.openCursor();
+        req.onsuccess = (event) => {
+          const cursor = event.target.result;
+          if (!cursor) { return; }
+          const value = cursor.value || {};
+          let changed = false;
+          if (Array.isArray(value.emails)) {
+            const before = value.emails.length;
+            value.emails = value.emails.filter((e) => cleaner.isValidEmail(e));
+            if (value.emails.length !== before) { changed = true; removed += (before - value.emails.length); }
+          }
+          if (value.email && !cleaner.isValidEmail(value.email)) {
+            value.email = (value.emails && value.emails.length) ? value.emails[0] : '';
+            changed = true;
+            removed++;
+          }
+          if (changed) { cursor.update(value); }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } catch (error) {
+      logError('[Storage] removeInvalidEmails failed:', error?.message || error);
+    }
+    if (cache.loaded) { cache.loaded = false; }
+    await bumpVersion();
+    return { removed };
+  }
+
   function watchExternalChanges() {
     if (!hasChromeStorage() || global.__llpeStorageWatched) {return;}
     global.__llpeStorageWatched = true;
@@ -645,6 +858,11 @@
     scheduleFlush,
     clearAll,
     clearEmails,
+    getEmailDetails,
+    getEmailsWithSources,
+    removeEmails,
+    removeInvalidEmails,
+    restoreEmails,
     createSession,
     updateSession,
     getSession,

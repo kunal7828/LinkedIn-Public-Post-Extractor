@@ -1,4 +1,4 @@
-# LinkedIn Public Post Extractor 3.2.0
+# LinkedIn Public Post Extractor 3.3.0
 
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-4285F4?style=flat-square&logo=googlechrome)](manifest.json)
 [![Chrome](https://img.shields.io/badge/chrome-114%2B%2B-4285F4?style=flat-square&logo=googlechrome)](manifest.json)

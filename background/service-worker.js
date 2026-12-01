@@ -613,6 +613,36 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           break;
         }
 
+        case 'GET_EMAIL_DETAILS': {
+          const details = await Storage.getEmailDetails(message.email);
+          sendResponse({ ok: true, details });
+          break;
+        }
+
+        case 'GET_EMAILS_WITH_SOURCES': {
+          const emails = await Storage.getEmailsWithSources();
+          sendResponse({ ok: true, emails });
+          break;
+        }
+
+        case 'REMOVE_EMAILS': {
+          const result = await Storage.removeEmails(message.emails || []);
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
+        case 'REMOVE_INVALID_EMAILS': {
+          const result = await Storage.removeInvalidEmails();
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
+        case 'RESTORE_EMAILS': {
+          const result = await Storage.restoreEmails();
+          sendResponse({ ok: true, ...result });
+          break;
+        }
+
         case 'GET_SETTINGS': {
           const settings = await Storage.getSettings();
           sendResponse({ ok: true, settings });
@@ -670,6 +700,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         case 'EXPORT_EMAILS_CSV':
         case 'EXPORT_EMAILS_JSON': {
           sendResponse(await handleEmailExport(message));
+          break;
+        }
+
+        case 'EXPORT_SELECTED_EMAILS': {
+          const selectedEmails = (message.emails || []).map((e) => String(e).trim().toLowerCase()).filter(Boolean);
+          if (selectedEmails.length === 0) {
+            sendResponse({ ok: false, error: 'No emails selected.' });
+            break;
+          }
+          const unique = [...new Set(selectedEmails)];
+          const state = await Storage.getState();
+          const keyword = Helpers.safeFilename(Helpers.searchKeywordFromUrl(state.searchUrl || ''), 'linkedin');
+          const content = EmailCleaner.buildEmailTxt(unique);
+          const result = await downloadFile(content, keyword + '-selected-emails.txt', 'text/plain;charset=utf-8', { saveAs: true });
+          sendResponse(result);
           break;
         }
 
