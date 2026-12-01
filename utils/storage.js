@@ -507,7 +507,7 @@
       const kw = String(r.searchKeyword || 'unknown').trim() || 'unknown';
       if (!keywordMap[kw]) { keywordMap[kw] = { keyword: kw, posts: 0, emails: 0, hiring: 0 }; }
       keywordMap[kw].posts++;
-      const recEmails = (Array.isArray(r.emails) ? r.emails.length : 0) + (r.email ? 1 : 0);
+      const recEmails = new Set([...(Array.isArray(r.emails) ? r.emails : []), ...(r.email ? [r.email] : [])].map((e) => String(e).toLowerCase())).size;
       keywordMap[kw].emails += recEmails;
       if (r.isHiring === true) { keywordMap[kw].hiring++; }
     }
